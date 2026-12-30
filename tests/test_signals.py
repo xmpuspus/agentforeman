@@ -10,6 +10,7 @@ from agentforeman.collector import (
     project_dir_name,
     repeating,
 )
+from agentforeman.control import Control, request_revision, write_json
 
 
 def timestamp(at_ms):
@@ -118,6 +119,74 @@ def test_provider_can_confirm_approval_without_a_local_hook(tmp_path):
     assert snapshot["approvals"] == []
     assert snapshot["sources"]["claude"]["status"] == "ok"
     assert snapshot["sources"]["codex"]["status"] == "missing"
+
+
+def test_a_stale_registry_wait_clears_after_new_user_input(tmp_path):
+    at = now_ms() - 3000
+    collector, path = fixture_session(
+        tmp_path, status="waiting", waitingFor="input needed", statusUpdatedAt=at
+    )
+    append(
+        path,
+        assistant(
+            "test",
+            at,
+            [{"type": "text", "text": "Do you want this?"}],
+            stop_reason="end_turn",
+        ),
+    )
+    assert collector.snapshot()["agents"][0]["attention"] == "input"
+    append(
+        path,
+        {
+            "type": "user",
+            "sessionId": "test",
+            "timestamp": timestamp(at + 1000),
+            "message": {"content": "Yes"},
+        },
+    )
+    assert collector.snapshot()["agents"][0]["attention"] is None
+
+
+def test_registry_read_error_keeps_previous_session_with_source_status(tmp_path):
+    collector, path = fixture_session(tmp_path)
+    append(
+        path, assistant("test", now_ms(), [{"type": "text", "text": "Latest reply"}])
+    )
+    before = collector.snapshot()
+    registry = collector.claude / "sessions"
+    registry.rename(collector.claude / "sessions_saved")
+    registry.write_text("This fixture cannot be scanned as a directory.")
+    snapshot = collector.snapshot()
+    assert snapshot["agents"][0]["last_message"] == "Latest reply"
+    assert snapshot["sources"]["claude"]["status"] == "error"
+    assert (
+        snapshot["sources"]["claude"]["last_ok_ms"]
+        == before["sources"]["claude"]["last_ok_ms"]
+    )
+
+
+def test_request_remains_visible_when_its_registry_is_missing(tmp_path):
+    control = Control(tmp_path / "control")
+    collector = Collector(tmp_path / "claude", tmp_path / "codex", control)
+    request = {
+        "id": "live",
+        "pid": os.getpid(),
+        "session_id": "hook-session",
+        "cwd": str(tmp_path),
+        "tool_name": "Bash",
+        "tool_input": {"command": "make check"},
+        "created_ms": now_ms(),
+    }
+    write_json(control.dir / "requests" / "live.json", request)
+    snapshot = collector.snapshot()
+    [agent] = snapshot["agents"]
+    assert agent["source"] == "Claude hook" and agent["attention"] == "approval"
+    assert not agent["controls"] and not agent["reply_ready"]
+    [approval] = snapshot["approvals"]
+    assert approval["cwd"] == str(tmp_path) and approval["reviewable"]
+    assert approval["revision"] == request_revision(request)
+    assert snapshot["sources"]["claude"]["status"] == "missing"
 
 
 def test_failed_edit_does_not_create_a_conflict_or_change_event(tmp_path):

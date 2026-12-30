@@ -166,7 +166,7 @@ def epoch_ms(value):
     """A team config stores joinedAt as epoch ms, as a number or a string."""
     try:
         return int(float(value))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return parse_ts(value)
 
 
@@ -260,6 +260,7 @@ class Transcript:
         self.last_message = None
         self.last_prompt = None
         self.user_after_assistant = False
+        self.last_prompt_ms = None
         self.interrupted_ms = None
         self.model = None
         self.context_tokens = None
@@ -358,6 +359,7 @@ class Transcript:
         if clean.startswith("[Request interrupted"):
             self.interrupted_ms = ts or 0
             self.user_after_assistant = True
+            self.last_prompt_ms = ts
         # isMeta rows hold skill text that Claude Code adds, not something the user typed.
         if (
             not has_result
@@ -367,6 +369,7 @@ class Transcript:
         ):
             self.last_prompt = clean[:200]
             self.user_after_assistant = True
+            self.last_prompt_ms = ts
 
     def _change(self, at_ms, kind, label):
         if at_ms is not None:
@@ -451,7 +454,7 @@ class Transcript:
         if msg.get("stop_reason") == "end_turn" and text:
             self._change(ts, "agent_report", text)
         model = msg.get("model")
-        if model and model != "<synthetic>":
+        if isinstance(model, str) and model and model != "<synthetic>":
             self.model = model
         self._take_usage(msg.get("usage"), msg.get("id") or row_id)
 
@@ -1000,14 +1003,17 @@ class Collector:
         return self._live_registry()
 
     def _live_registry(self):
-        return [
-            e
-            for _, e in self.registry.values()
-            if isinstance(e, dict)
-            and isinstance(e.get("sessionId"), str)
-            and (pid := e.get("pid"))
-            and pid_alive(pid)
-        ]
+        active = {}
+        for modified, entry in self.registry.values():
+            if not isinstance(entry, dict):
+                continue
+            sid, pid = entry.get("sessionId"), entry.get("pid")
+            if not isinstance(sid, str) or not sid or not pid_alive(pid):
+                continue
+            prior = active.get(sid)
+            if prior is None or modified > prior[0]:
+                active[sid] = modified, entry
+        return [entry for _, entry in active.values()]
 
     @staticmethod
     def _matches_session(path, sid):
@@ -1256,6 +1262,7 @@ class Collector:
         self._forget_ended(live, used)
         self.diffs = {k: v for k, v in self.diffs.items() if k in self.diffs_seen}
         files = self._shared(agents, edits)
+        agents.extend(self._orphan_approvals(agents, at_ms))
         if self.control and self.sources["claude"]["status"] in ("ok", "partial"):
             self.control.write_edits(files)
         counts = {"working": 0, "your_turn": 0, "waiting": 0, "idle": 0}
@@ -1274,6 +1281,41 @@ class Collector:
             "rules": self.ctl["rules"],
             "guard": {"mode": self.ctl["guard"]},
         }
+
+    def _orphan_approvals(self, agents, at_ms):
+        """Expose a live Claude hook when its session cannot be found."""
+        seen = {a["session_id"] for a in agents}
+        seen.update(
+            s["agent_id"]
+            for a in agents
+            for s in a["subagents"]
+            if s.get("backend") == "tmux"
+        )
+        for sid, requests in self.ctl["requests"].items():
+            if not isinstance(sid, str) or not sid or sid in seen:
+                continue
+            request = next(
+                (r for r in requests if (r.get("provider") or "claude") == "claude"),
+                None,
+            )
+            if not request:
+                continue
+            cwd = request.get("cwd")
+            entry = {
+                "sessionId": sid,
+                "cwd": cwd if isinstance(cwd, str) else "",
+                "entrypoint": "hook",
+                "status": "waiting",
+            }
+            agent = self._agent(entry, None, None, at_ms)
+            agent.update(
+                source="Claude hook",
+                controls=False,
+                shared_files=[],
+                reply_ready=False,
+                reply_id=None,
+            )
+            yield agent
 
     def _history(self, agents):
         if self.control is None:
@@ -1366,20 +1408,17 @@ class Collector:
     def _status(e, tr):
         reg = e.get("status")
         la = tr.last_assistant if tr else None
+        updated = epoch_ms(e.get("statusUpdatedAt"))
         if reg == "busy":
-            return (
-                "working",
-                False,
-                e.get("statusUpdatedAt") or (tr.last_entry_ms if tr else None),
-            )
-        if reg == "waiting":
-            return (
-                "waiting",
-                False,
-                e.get("statusUpdatedAt") or (la["ts_ms"] if la else None),
-            )
-        if tr and tr.user_after_assistant:
+            return "working", False, updated or (tr.last_entry_ms if tr else None)
+        if (
+            tr
+            and tr.user_after_assistant
+            and (reg != "waiting" or (updated and (tr.last_prompt_ms or 0) > updated))
+        ):
             return "idle", False, tr.last_entry_ms
+        if reg == "waiting":
+            return "waiting", False, updated or (la["ts_ms"] if la else None)
         if la and la["stop"] == "end_turn":
             return "your_turn", False, la["ts_ms"]
         if tr and tr.unanswered():
@@ -1391,7 +1430,7 @@ class Collector:
         if approval:
             return "approval"
         reason = str(e.get("waitingFor") or "").strip().casefold()
-        if e.get("status") == "waiting":
+        if status == "waiting" and e.get("status") == "waiting":
             if reason in ("permission prompt", "sandbox request"):
                 return "approval"
             if reason in ("input needed", "worker request", "dialog open"):
@@ -1413,19 +1452,26 @@ class Collector:
         detail = str(inp.get("command") or inp.get("file_path") or inp.get("url") or "")
         key = hook.rule_key(tool, inp)
         rid = req.get("id")
+        provider = req.get("provider") or "claude"
         revision = request_revision(req)
         diff_key = (rid, revision, cwd)
         if diff_key not in self.diffs:
             self.diffs[diff_key] = approval_diff(tool, inp, cwd)
         self.diffs_seen.add(diff_key)
         diff, note = self.diffs[diff_key]
-        similar = sum(1 for r, k in self.ctl["keys"] if k == key and r.get("id") != rid)
+        similar = sum(
+            1
+            for r, k in self.ctl["keys"]
+            if k == key
+            and r.get("id") != rid
+            and (r.get("provider") or "claude") == provider
+        )
         return {
             "request_id": rid,
             "revision": revision,
             "reviewable": reviewable(req),
             "session_id": req.get("session_id"),
-            "provider": req.get("provider") or "claude",
+            "provider": provider,
             "cwd": req.get("cwd") or cwd,
             "tool": tool,
             "summary": summarize(tool, inp),
@@ -1439,7 +1485,7 @@ class Collector:
             "diff": diff,
             "diff_note": note,
             "rule_key": key,
-            "rule_ok": not req.get("provider") == "codex" and hook.rule_valid(key),
+            "rule_ok": provider == "claude" and hook.rule_valid(key),
             "similar": similar,
         }
 
@@ -1496,11 +1542,13 @@ class Collector:
     def _agent(self, e, tr, path, at_ms, mates=()):
         status, guess, since = self._status(e, tr)
         sid = e.get("sessionId") or ""
-        cwd = e.get("cwd") or ""
+        cwd = e["cwd"] if isinstance(e.get("cwd"), str) else ""
+        provider = e.get("provider") or "claude"
+        hook_only = e.get("entrypoint") == "hook"
         approvals = [
-            self._approval(r, cwd)
+            self._approval(r, "" if hook_only else cwd)
             for r in self.ctl["requests"].get(sid, [])
-            if r.get("provider") != "codex"
+            if (r.get("provider") or "claude") == provider
         ]
         # Display the teammate under its lead. Revision still covers the original request.
         for m in mates:
@@ -1529,7 +1577,7 @@ class Collector:
         subs, total = subs + list(mates), total + len(mates)
         self._sub_controls(subs)
         busy = e.get("status") == "busy"
-        if not busy and self.control:
+        if not busy and self.control and provider == "claude" and not hook_only:
             # The turn ended, so the next tool call starts a new turn.
             self._drop("notes", sid)
             self._drop("stops", f"session-{sid}")
@@ -1543,7 +1591,8 @@ class Collector:
         installed = self.ctl["installed"]
         bridge = e.get("bridgeSessionId")
         return {
-            "kind": "claude",
+            "kind": provider,
+            "provider": provider,
             "pid": e.get("pid"),
             "session_id": sid,
             "name": e.get("name") or sid[:8],
