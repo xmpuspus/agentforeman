@@ -28,8 +28,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote
 
-from agentforeman.collector import Collector
 from agentforeman.control import Control
+from agentforeman.providers import IntegratedCollector
 
 # A server started outside a login shell often lacks `code` on PATH, so look in the app bundle too.
 VSCODE_CLI = [
@@ -67,7 +67,7 @@ FILES = {
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
 }
 TICK_S = 1.5
-HEARTBEAT_S = 15
+HEARTBEAT_S = 5
 POST_ROUTES = {
     "/api/open": "_open",
     "/api/approve": "_approve",
@@ -135,6 +135,47 @@ class Hub:
         self.version = 0
         self.ready = threading.Event()
         self.wake = threading.Event()
+        self.last_success_ms = None
+        self.failed = False
+
+    def health(self):
+        stamp = self.last_success_ms
+        return {
+            "stale": self.failed or stamp is None or time.time() * 1000 - stamp > 10000,
+            "last_success_ms": stamp,
+        }
+
+    def publish(self, state):
+        with self.cond:
+            self.failed = state is None
+            if state is None:
+                if self.state is None:
+                    return
+                state = dict(self.state)
+            else:
+                self.last_success_ms = state["generated_at"]
+            state.update(self.health())
+            content = {
+                k: v
+                for k, v in state.items()
+                if k not in ("generated_at", "last_success_ms")
+            }
+            content["sources"] = {
+                k: {
+                    field: value
+                    for field, value in info.items()
+                    if field != "last_ok_ms"
+                }
+                for k, info in state.get("sources", {}).items()
+            }
+            key = json.dumps(content, sort_keys=True)
+            self.state = state
+            self.body = json.dumps(state).encode()
+            if key != getattr(self, "_key", None):
+                self._key = key
+                self.version += 1
+                self.cond.notify_all()
+            self.ready.set()
 
     def poke(self):
         """Rebuilds the state now, so a button press shows at once."""
@@ -144,24 +185,12 @@ class Hub:
         while True:
             started = time.time()
             try:
-                state = self.collector.snapshot()
+                self.publish(self.collector.snapshot())
+                if not self.health()["stale"]:
+                    (self.collector.folder / "listening").touch()
             except Exception as e:  # keep serving the last good state
                 print(f"snapshot failed: {e!r}", file=sys.stderr, flush=True)
-                state = None
-            if state is not None:
-                key = json.dumps(
-                    {k: v for k, v in state.items() if k != "generated_at"},
-                    sort_keys=True,
-                )
-                with self.cond:
-                    changed = key != getattr(self, "_key", None)
-                    self._key = key
-                    self.state = state
-                    self.body = json.dumps(state).encode()
-                    if changed:
-                        self.version += 1
-                        self.cond.notify_all()
-                self.ready.set()
+                self.publish(None)
             self.wake.wait(max(0.2, TICK_S - (time.time() - started)))
             self.wake.clear()
 
@@ -306,6 +335,8 @@ class Handler(BaseHTTPRequestHandler):
                 )
             with self.hub.cond:
                 body = self.hub.body
+                if self.hub.health()["stale"]:
+                    body = json.dumps({**self.hub.state, **self.hub.health()}).encode()
             return self._send(HTTPStatus.OK, body)
         if path == "/api/events":
             return self._events()
@@ -338,6 +369,15 @@ class Handler(BaseHTTPRequestHandler):
             body = self._body()
         except ValueError:
             return self._json(HTTPStatus.BAD_REQUEST, {"error": "send a JSON object"})
+        if (
+            isinstance(self.hub, Hub)
+            and self.hub.health()["stale"]
+            and path != "/api/open"
+        ):
+            return self._json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {"error": "Session data is stale. Wait for a refresh."},
+            )
         return getattr(self, POST_ROUTES[path])(body)
 
     def _open(self, body):
@@ -535,7 +575,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.wfile.write(b"event: state\ndata: " + body + b"\n\n")
                     seen = version
                 else:
-                    self.wfile.write(b": keep-alive\n\n")
+                    health = json.dumps(self.hub.health()).encode()
+                    self.wfile.write(b"event: health\ndata: " + health + b"\n\n")
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             return
@@ -558,12 +599,13 @@ def serve(
     control_dir="~/.agentforeman",
     dry_open=False,
     open_browser=False,
+    agent_list=True,
 ):
     control = Control(control_dir)
     # The folder holds the hooks' requests and the rules, so only this user may read it.
     control.dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(control.dir, 0o700)
-    hub = Hub(Collector(claude_dir, codex_dir, control))
+    hub = Hub(IntegratedCollector(claude_dir, codex_dir, control, agent_list))
     threading.Thread(target=hub.run, daemon=True).start()
     Handler.hub = hub
     Handler.control = control
@@ -586,4 +628,6 @@ def serve(
     except KeyboardInterrupt:
         # Without the server, edits.json goes stale, so the edit hook need not start Python.
         (control.dir / "edits.any").unlink(missing_ok=True)
+    finally:
+        (control.dir / "listening").unlink(missing_ok=True)
     return 0

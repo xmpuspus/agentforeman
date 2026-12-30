@@ -8,7 +8,7 @@ from test_acceptance import ROOT
 sys.path.insert(0, str(ROOT))
 
 from agentforeman.collector import Collector, Teams  # noqa: E402
-from agentforeman.control import Control  # noqa: E402
+from agentforeman.control import Control, request_revision  # noqa: E402
 from agentforeman.demo import TEAM, TEAM_LEAD, Home, Writer  # noqa: E402
 
 
@@ -120,7 +120,16 @@ def test_demo_approves_similar_calls_and_an_edit():
     try:
         ctl = Control(home.control)
         collector = Collector(home.claude, home.codex, ctl)
-        assert ctl.decide_all("demo-eval-a", "allow", similar=True) == (None, 2)
+        selected = [
+            {"request_id": r["id"], "revision": request_revision(r)}
+            for r in ctl.open_requests()
+            if r["id"] in ("demo-eval-a", "demo-eval-b")
+        ]
+        error, outcomes = ctl.decide_selection(selected, "allow")
+        assert not error and [x["status"] for x in outcomes] == [
+            "submitted",
+            "submitted",
+        ]
         assert ctl.decide("demo-edit", "allow") is None
 
         def answered():

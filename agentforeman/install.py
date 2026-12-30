@@ -169,7 +169,7 @@ def backup(settings_path):
 
 def run(settings, control_dir, uninstall=False):
     settings_path = Path(settings).expanduser()
-    control = Path(control_dir).expanduser()
+    control = Path(control_dir).expanduser().absolute()
     try:
         data = json.loads(settings_path.read_text()) if settings_path.exists() else {}
     except ValueError as e:
@@ -193,11 +193,13 @@ def run(settings, control_dir, uninstall=False):
     hooks = data.setdefault("hooks", {})
     for event, entry in entries(control):
         hooks.setdefault(event, []).append(entry)
+    settings_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     write_settings(settings_path, data)
     (control / "installed.json").write_text(
         json.dumps(
             {
                 "installed_ms": int(time.time() * 1000),
+                "settings_path": str(settings_path.absolute()),
                 "hook_sha256": sha256(HOOK_SOURCE),
             }
         )

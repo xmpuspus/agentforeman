@@ -1255,6 +1255,7 @@ class Home:
         sha = hashlib.sha256(
             (PACKAGE / "agentforeman_hook.py").read_bytes()
         ).hexdigest()
+        self.put("", "demo.json", {"sample": True})
         self.put(
             "",
             "installed.json",
@@ -1268,6 +1269,8 @@ class Home:
                     "id": rid,
                     "pid": self.fake_hook(),
                     "session_id": self.paths[ask["key"]]["sid"],
+                    "cwd": self.paths[ask["key"]]["reg"]["cwd"],
+                    "tool_use_id": ask["tid"],
                     "tool_name": ask["tool"],
                     "tool_input": ask["input"],
                     "created_ms": int((self.now - ask["ago"]) * 1000),
@@ -1468,7 +1471,14 @@ class Writer(threading.Thread):
         ):
             decision = json.loads(d.read_text())
             d.unlink()
-            (c / "requests" / d.name).unlink(missing_ok=True)
+            from agentforeman.agentforeman_hook import record_receipt
+
+            request = c / "requests" / d.name
+            if request.is_file():
+                record_receipt(
+                    c, json.loads(request.read_text()), "ack", decision.get("behavior")
+                )
+                request.unlink(missing_ok=True)
             ask = self.home.asks.pop(d.stem, None)
             if ask:
                 self.answer(ask, decision.get("behavior") == "allow", now)

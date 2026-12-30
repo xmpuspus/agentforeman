@@ -61,11 +61,11 @@ class Pointer:
 
     def box(self, selector):
         # Each state update rebuilds the page, so an element can be gone for a moment.
-        for _ in range(20):
+        for _ in range(3):
             el = self.page.locator(selector).first
             try:
-                el.scroll_into_view_if_needed(timeout=10000)
-                box = el.bounding_box(timeout=10000)
+                el.scroll_into_view_if_needed(timeout=3000)
+                box = el.bounding_box(timeout=3000)
             except PlaywrightError:
                 box = None
             if box:
@@ -79,12 +79,7 @@ class Pointer:
         # A second click on the same button must land inside its 4 s confirm window.
         if abs(x - self.x) < 3 and abs(y - self.y) < 3:
             return
-        steps = max(8, ms // 16)
-        for i in range(1, steps + 1):
-            self.page.mouse.move(
-                self.x + (x - self.x) * i / steps, self.y + (y - self.y) * i / steps
-            )
-            self.page.wait_for_timeout(16)
+        self.page.mouse.move(x, y, steps=max(4, ms // 60))
         self.x, self.y = x, y
 
     def click(self, selector, dx=0.5, dy=0.5, pause=900):
@@ -142,22 +137,23 @@ def scene_hero(page, base, p):
 
 
 def scene_approve_similar(page, base, p):
-    """Two sessions wait on `make eval`. Approve all 2 asks to confirm, then answers both."""
+    """Review both make eval commands before approving the selected pair."""
     go(page, "overview")
     page.wait_for_timeout(800)
     for sid in ("demo-features", "demo-scam"):
         p.to(f".panel.attn tr[data-sid='{sid}'] td:nth-child(4)", dx=0.25)
         page.wait_for_timeout(600)
     open_session(p, "demo-scam", ".panel.attn")
-    confirm(page, p, "#drawer [data-approve-similar]", "#drawer .approval")
+    p.click("#drawer [data-approve-similar]", pause=1200)
+    p.click("#drawer [data-confirm-batch]", pause=300)
+    page.wait_for_selector("#drawer [data-confirm-batch]", state="detached")
     page.wait_for_timeout(900)
     page.keyboard.press("Escape")
     page.wait_for_timeout(300)
-    p.to(".panel.attn tr[data-sid='demo-scam'] td:nth-child(4)", dx=0.25)
     # Both sessions run their evals, then come back with their result.
     for sid in ("demo-features", "demo-scam"):
         page.wait_for_selector(
-            f".panel.attn tr[data-sid='{sid}'] .badge.b-input", timeout=10000
+            f".sessions tr[data-sid='{sid}'] .badge.b-done", timeout=12000
         )
     page.wait_for_timeout(2200)
 
@@ -242,7 +238,8 @@ def scene_rules(page, base, p):
     add = "#content [data-rule-add='Bash(make eval)']"
     p.to(add, dx=0.5)
     page.wait_for_timeout(700)
-    p.click(add, pause=200)
+    p.click(add, pause=900)
+    p.click("[data-save-rule]", pause=300)
     page.wait_for_selector("#content [data-rule-remove='Bash(make eval)']")
     page.wait_for_timeout(1000)
     p.click("#content [data-rules-enabled]", pause=200)

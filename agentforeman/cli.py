@@ -10,6 +10,7 @@ Run: agentforeman [serve] [--port 4320] [--open]
 import argparse
 import hmac
 import json
+import os
 import secrets
 import sys
 import urllib.request
@@ -31,13 +32,16 @@ def parser():
     ap.add_argument(
         "--version", action="version", version=f"agentforeman {__version__}"
     )
-    sub = ap.add_subparsers(
-        dest="command", metavar="{serve,open,demo,install,uninstall}"
-    )
+    claude = os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude"
+    codex = os.environ.get("CODEX_HOME") or "~/.codex"
+    sub = ap.add_subparsers(dest="command")
     s = sub.add_parser("serve", help="serve the page on 127.0.0.1 (the default)")
     s.add_argument("--port", type=int, default=4320)
-    s.add_argument("--claude-dir", default="~/.claude")
-    s.add_argument("--codex-dir", default="~/.codex")
+    s.add_argument("--claude-dir", default=claude)
+    s.add_argument("--codex-dir", default=codex)
+    s.add_argument(
+        "--no-agent-list", action="store_true", help="skip claude agents --json"
+    )
     s.add_argument("--control-dir", default=CONTROL_DIR)
     s.add_argument(
         "--dry-open",
@@ -66,8 +70,38 @@ def parser():
         ("uninstall", "remove the control hooks from Claude Code"),
     ):
         p = sub.add_parser(name, help=text)
-        p.add_argument("--settings", default="~/.claude/settings.json")
+        p.add_argument("--settings", default=str(Path(claude) / "settings.json"))
         p.add_argument("--control-dir", default=CONTROL_DIR)
+    p = sub.add_parser(
+        "doctor", help="check configured locations and hooks without writing"
+    )
+    p.add_argument("--claude-dir", default=claude)
+    p.add_argument("--codex-dir", default=codex)
+    p.add_argument("--control-dir", default=CONTROL_DIR)
+    p.add_argument("--json", action="store_true")
+    for name in ("install-codex", "uninstall-codex", "codex-hook"):
+        p = sub.add_parser(name)
+        p.add_argument("--control-dir", default=CONTROL_DIR)
+        if name != "codex-hook":
+            p.add_argument("--settings", default=str(Path(codex) / "hooks.json"))
+        if name != "uninstall-codex":
+            p.add_argument(
+                "--approvals",
+                action="store_true",
+                help="route supported permission requests to the local inbox",
+            )
+    p = sub.add_parser(
+        "check", help="run a local check and record the exit code at this revision"
+    )
+    p.add_argument("--cwd", default=".")
+    p.add_argument("--control-dir", default=CONTROL_DIR)
+    p.add_argument("--name", default="Local check")
+    p.add_argument("argv", nargs=argparse.REMAINDER)
+    p = sub.add_parser(
+        "clear-history",
+        help="delete local decision receipts, Codex observations and recorded checks",
+    )
+    p.add_argument("--control-dir", default=CONTROL_DIR)
     return ap
 
 
@@ -131,7 +165,26 @@ def main(argv=None):
             control_dir=args.control_dir,
             dry_open=args.dry_open,
             open_browser=args.open,
+            agent_list=not args.no_agent_list,
         )
+    if args.command == "doctor":
+        from agentforeman.providers import doctor
+
+        return doctor(args)
+    if args.command == "check":
+        from agentforeman.workspace import run_check
+
+        return run_check(args)
+    if args.command == "clear-history":
+        from agentforeman.providers import clear_history
+
+        return clear_history(Path(args.control_dir).expanduser())
+    if args.command in ("install-codex", "uninstall-codex", "codex-hook"):
+        from agentforeman.codex import configure, receive
+
+        if args.command == "codex-hook":
+            return receive(Path(args.control_dir).expanduser(), args.approvals)
+        return configure(args)
     if args.command == "open":
         return open_page(args.port, args.control_dir, args.print)
     if args.command == "demo":
