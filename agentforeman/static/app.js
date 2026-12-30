@@ -10,7 +10,7 @@ const TRACE_WINDOW_MS = 2 * 60 * MIN;
 let S = null;
 let offset = 0;
 let lastUpdate = 0;
-let prevNeeds = null;
+let seenAttention = null;
 let route = "overview";
 let drawer = null; // { sid, aid } where aid is set for a subagent drawer
 let drawerTab = "timeline";
@@ -339,7 +339,12 @@ function diffHtml(diff) {
 function similarEntries(request) {
   if (!request.rule_key) return [];
   return approvalEntries(agents()).filter(({ request: candidate }) =>
-    candidate.rule_key === request.rule_key && (candidate.provider || "claude") === (request.provider || "claude") && readyForReview(candidate));
+    candidate.rule_key === request.rule_key && (candidate.provider || "claude") === (request.provider || "claude") && readyForReview(candidate))
+    .sort(({ request: a }, { request: b }) => {
+      if (a.request_id === request.request_id) return -1;
+      if (b.request_id === request.request_id) return 1;
+      return (a.created_ms ?? Infinity) - (b.created_ms ?? Infinity);
+    });
 }
 function similarButton(r) {
   const n = similarEntries(r).length;
@@ -546,7 +551,7 @@ function sharedPanel(list) {
     <table class="grid"><colgroup><col><col style="width:40%"></colgroup><thead><tr>${hth("File", "A file that two or more live sessions edited in the last 30 minutes.")}${hth("Sessions", "Every live session that edited it, with its subagents.")}</tr></thead><tbody>${rows}</tbody></table></section>`;
 }
 
-const CHANGE_LABELS = { edit: "Confirmed edit", failure: "Tool error", failed: "Tool error", subagent: "Subagent finished", result: "Tool result", pending_edit: "Edit pending", report: "Agent report" };
+const CHANGE_LABELS = { edit: "Confirmed edit", failure: "Tool error", failed: "Tool error", subagent: "Subagent finished", result: "Tool result", tool_result: "Tool result", tool_error: "Tool error", hook: "Codex event", pending_edit: "Edit pending", report: "Agent report" };
 const CURRENT_STATUS = { submitted: "Submitted", ack: "Hook acknowledged", acknowledged: "Hook acknowledged", delivered: "Hook acknowledged", executed: "Tool returned", succeeded: "Tool succeeded", failed: "Tool failed", expired: "Expired", outside: "Answered in the native client", closed: "Prompt closed", superseded: "Replaced by a newer action", changed: "Request changed", already_answered: "Already answered", native_review: "Review in the native client", missing: "Request unavailable", unknown: "Outcome unknown" };
 function statusLabel(status) {
   return Object.hasOwn(CURRENT_STATUS, status) ? CURRENT_STATUS[status] : String(status || "Unknown").replace(/_/g, " ");
@@ -801,11 +806,11 @@ function viewCodex() {
     <table class="grid"><colgroup><col style="width:130px"><col><col style="width:140px"><col style="width:100px"></colgroup>
     <thead><tr>${hth("Last turn", "Status of the thread’s newest turn.")}${hth("Thread", "Thread title or subagent’s nickname.")}${hth("Model", "Model of the thread.")}${hth("Updated", "Time since the thread last changed.", "num")}</tr></thead><tbody>${rows}</tbody></table></section>${sourceStatus()}`;
 }
-function timelineHtml(acts, emptyText) {
+function timelineHtml(acts, emptyText, waiting = false) {
   return `<ul class="timeline">${acts
     .map((x) => {
       // actHtml already shows an Error badge.
-      const state = x.done ? "" : '<span class="badge b-running" data-tip="No result yet.">Running</span>';
+      const state = x.done ? "" : `<span class="badge b-running" data-tip="The tool has not returned a result.">${waiting ? "Awaiting result" : "Running"}</span>`;
       const dur = x.end_ms ? `<span class="dur">${fmt(x.end_ms - x.ts_ms)}</span>` : "";
       return `<li class="${x.done ? "" : "open"}"><time data-tip="${esc(stamp(x.ts_ms))}">${clock(x.ts_ms)}</time><span class="node"></span><div class="tl-body">${actHtml(x)}${state}${dur}</div></li>`;
     })
@@ -879,7 +884,7 @@ function sessionDrawer(a) {
       ${a.last_message ? `<div class="msg"><div class="msg-h">${stateOf(a) === "finished" ? "Agent report" : "Latest reply"}</div>${esc(a.last_message)}</div>` : ""}
       ${a.provider !== "codex" ? replyBox(a) : ""}
       ${a.provider !== "codex" ? steerBox(a.session_id, nameOf(a), a.note, a.busy && !stale()) : ""}
-      ${timelineHtml(a.timeline || [], "No tool calls in the transcript tail.")}`;
+      ${timelineHtml(a.timeline || [], "No tool calls in the transcript tail.", stateOf(a) !== "running")}`;
   }
   const run = subs.filter(isWorkingSub).length;
   return `<div class="d-head">
@@ -1024,17 +1029,30 @@ function notifyNew(st) {
   if (stale()) return;
   const events = new Map();
   for (const a of st.agents) {
-    for (const r of approvalsOf(a)) events.set(`permission:${r.provider || "claude"}:${r.request_id}`, `${providerName(r.provider || a.provider)} needs a permission decision`);
+    for (const r of approvalsOf(a)) {
+      events.set(`permission:${r.provider || "claude"}:${r.request_id}`, { sid: a.session_id, rid: r.request_id, label: `${providerName(r.provider || a.provider)} needs a permission decision` });
+    }
     if (a.attention_id && needsYou(a) && !approvalsOf(a).length) {
-      events.set(`session:${a.session_id}:${a.attention_id}`, `${providerName(a.provider)} needs your input`);
+      events.set(`session:${a.session_id}:${a.attention_id}`, { sid: a.session_id, rid: null, label: `${providerName(a.provider)} needs your input` });
     }
   }
-  if (prevNeeds && localStorage.getItem("agentforeman-notify") === "on" && "Notification" in window && Notification.permission === "granted") {
-    for (const [id, message] of events) {
-      if (!prevNeeds.has(id)) new Notification(message, { tag: id });
+  if (seenAttention && localStorage.getItem("agentforeman-notify") === "on" && "Notification" in window && Notification.permission === "granted") {
+    for (const [id, event] of events) {
+      if (seenAttention.has(id)) continue;
+      const notification = new Notification(event.label, { tag: id });
+      notification.onclick = () => {
+        window.focus();
+        openDrawer(event.sid, null, event.rid);
+        notification.close();
+      };
     }
   }
-  prevNeeds = new Set(events.keys());
+  if (!seenAttention) seenAttention = new Set();
+  for (const id of events.keys()) {
+    seenAttention.delete(id);
+    seenAttention.add(id);
+  }
+  while (seenAttention.size > 1000) seenAttention.delete(seenAttention.values().next().value);
 }
 // A rebuild under a pressed pointer swallows the click, and a rebuild under a text
 // selection drops it. Both wait, and the newest state renders once they end.
