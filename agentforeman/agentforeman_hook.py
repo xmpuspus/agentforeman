@@ -183,33 +183,54 @@ def attended():
 
 
 def agent_transcript(data):
-    """The transcript that holds the tool call: the subagent's own file for a subagent."""
-    path = data.get("transcript_path") or ""
-    aid = str(data.get("agent_id") or "")
-    if path and aid and "/" not in aid:
-        sub = Path(path).with_suffix("") / "subagents" / f"agent-{aid}.jsonl"
-        if sub.exists():
-            return str(sub)
-    return path
+    """Use a subagent transcript only when its file belongs to that subagent."""
+    path = data.get("transcript_path")
+    if not isinstance(path, str) or not path:
+        return ""
+    aid = data.get("agent_id")
+    if not aid:
+        return path
+    if not isinstance(aid, str) or not RECEIPT_ID.fullmatch(aid):
+        return ""
+    name = f"agent-{aid}.jsonl"
+    source = Path(path)
+    if source.name == name and source.parent.name == "subagents":
+        return path
+    sub = source.with_suffix("") / "subagents" / name
+    return str(sub) if sub.is_file() else ""
+
+
+def matching_row(row, data):
+    if not isinstance(row, dict):
+        return False
+    sid, aid = data.get("session_id"), data.get("agent_id")
+    if sid and row.get("sessionId") and row["sessionId"] != sid:
+        return False
+    if row.get("agentId") and row["agentId"] != aid:
+        return False
+    return bool(aid) or not row.get("isSidechain")
+
+
+def row_blocks(row):
+    message = row.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    return content if isinstance(content, list) else []
 
 
 def result_ids(row):
-    content = (row.get("message") or {}).get("content")
-    if row.get("type") != "user" or not isinstance(content, list):
+    if row.get("type") != "user":
         return set()
     return {
-        b.get("tool_use_id")
-        for b in content
-        if isinstance(b, dict) and b.get("type") == "tool_result"
+        b["tool_use_id"]
+        for b in row_blocks(row)
+        if isinstance(b, dict)
+        and b.get("type") == "tool_result"
+        and isinstance(b.get("tool_use_id"), str)
     }
 
 
 def find_call(path, data):
-    """Returns (tool_use_id, answered, end offset) for this call in the transcript tail.
-
-    Claude Code writes the tool call's row before it opens the dialog. The newest row with
-    the same tool name and input is this call, unless the hook input names the ID.
-    """
+    """Match an explicit ID or a unique tool input in the transcript tail."""
     try:
         with open(path, "rb") as f:
             size = f.seek(0, 2)
@@ -219,27 +240,35 @@ def find_call(path, data):
         return None, False, 0
     end = size - len(chunk) + chunk.rfind(b"\n") + 1
     want = data.get("tool_use_id")
-    found, done = want, set()
+    if not isinstance(want, str) or not want:
+        want = None
+    candidates, done = set(), set()
     for line in chunk[: end - (size - len(chunk))].splitlines():
         try:
             row = json.loads(line)
         except ValueError:
             continue
+        if not matching_row(row, data):
+            continue
         done |= result_ids(row)
         if want or row.get("type") != "assistant":
             continue
-        for b in (row.get("message") or {}).get("content") or []:
+        for b in row_blocks(row):
             if (
                 isinstance(b, dict)
                 and b.get("type") == "tool_use"
                 and b.get("name") == data.get("tool_name")
                 and b.get("input") == data.get("tool_input")
+                and isinstance(b.get("id"), str)
+                and b["id"]
             ):
-                found = b.get("id")
-    return found, bool(found) and found in done, end
+                candidates.add(b["id"])
+    if want is None and len(candidates) == 1:
+        want = candidates.pop()
+    return want, want in done, end
 
 
-def answered(path, offset, tool_use_id):
+def answered(path, offset, tool_use_id, data):
     """Reads whole new lines after offset. Returns (answered, new offset)."""
     try:
         with open(path, "rb") as f:
@@ -252,10 +281,11 @@ def answered(path, offset, tool_use_id):
         if tool_use_id.encode() not in line:
             continue
         try:
-            if tool_use_id in result_ids(json.loads(line)):
-                return True, offset + cut
+            row = json.loads(line)
         except ValueError:
             continue
+        if matching_row(row, data) and tool_use_id in result_ids(row):
+            return True, offset + cut
     return False, offset + cut
 
 
@@ -585,7 +615,7 @@ def permission(data):
                     record_receipt(HOME, request, "closed")
                     return
                 if call:
-                    done, offset = answered(transcript, offset, call)
+                    done, offset = answered(transcript, offset, call, data)
                     if done:
                         log("permission end: answered outside AgentForeman")
                         record_receipt(HOME, request, "outside")
