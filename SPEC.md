@@ -15,17 +15,17 @@ These rules replace the corresponding 0.1 rules below. They apply to the install
 9. The project filter includes Codex paths. Filter counts and shared files consistently. Display descendant threads at every depth. An optional Codex hook records lifecycle events and can route supported approvals through the inbox. History alone does not enable controls.
 10. Keep commands, decisions and both choices visible in split windows. Give keyboard users access to review. Keep focus in the panel during refresh and restore it on close. Show partial inputs and stale data before any action.
 
-AgentForeman is a local web app. It finds every live Claude Code session on this Mac, including VS Code panel sessions and their subagents. It shows what each one does now, what it did last, and which ones wait for the user. With its hooks installed, it also approves or denies a waiting tool call, sends a reply to a session, stops a subagent or a whole session, and sends a steering note to a working agent.
+AgentForeman runs locally on a Mac. It lists Claude Code sessions in VS Code and terminals, including subagents. It shows current work, recent actions and requests for input. Claude hooks let users approve or deny requests, reply, steer and stop individual agents or sessions.
 
 ## Constraints
 
 - Python 3.11+ standard library only. No `pip install`, no npm, no build step, no CDN.
 - Bind to `127.0.0.1` only. Default port `4320`. Never use port `4317`.
 - The server never writes to the Claude or Codex folders, and never changes settings.
-- The server writes only to its control folder, `~/.agentforeman/` (`--control-dir`). The hooks read and write the same folder.
+- The server writes only to its control folder, `$HOME/.agentforeman/` (`--control-dir`). The hooks read and write the same folder.
 - The server creates its control folder with mode `0700`, so only the user can read it.
-- Only `agentforeman install` changes `~/.claude/settings.json`, and only when the user runs it. It makes a backup first. `agentforeman uninstall` removes exactly what it added.
-- Never list or read all of `~/.claude/projects`. Open only the transcripts of live sessions, their subagents, and the split-pane teammates of live sessions.
+- Only `agentforeman install` changes `$HOME/.claude/settings.json`, and only when the user runs it. It makes a backup first. `agentforeman uninstall` removes exactly what it added.
+- Never list or read all of `$HOME/.claude/projects`. Open only the transcripts of live sessions, their subagents, and the split-pane teammates of live sessions.
 - Security software on some Macs scans each file that the server opens. Keep opens few.
 - Read each transcript tail once, then only the new bytes.
 
@@ -34,19 +34,30 @@ AgentForeman is a local web app. It finds every live Claude Code session on this
 The code is one Python package, `agentforeman`. `python3 -m agentforeman` and the console script `agentforeman` run `agentforeman.cli:main`.
 
 ```
-agentforeman [serve] [--port 4320] [--claude-dir ~/.claude] [--codex-dir ~/.codex] [--control-dir ~/.agentforeman] [--dry-open] [--open]
+agentforeman [serve] [--port 4320] [--claude-dir $HOME/.claude] [--codex-dir $HOME/.codex] [--control-dir $HOME/.agentforeman] [--dry-open] [--open]
 agentforeman demo [--port 4321]
-agentforeman install [--settings ~/.claude/settings.json] [--control-dir ~/.agentforeman]
-agentforeman uninstall [--settings ~/.claude/settings.json] [--control-dir ~/.agentforeman]
+agentforeman install [--settings $HOME/.claude/settings.json] [--control-dir $HOME/.agentforeman]
+agentforeman uninstall [--settings $HOME/.claude/settings.json] [--control-dir $HOME/.agentforeman]
 agentforeman --version
 ```
 
 - `serve` is the default when no command is given.
 - `--open` opens the page in the browser after the server starts.
 - `--version` prints `agentforeman <version>`. The version lives only in `agentforeman/__init__.py`.
-- Port `4317` is refused for `serve` and `demo`.
+- Reject port `4317` for both `serve` and `demo`.
 
 The server prints one line with its URL. `GET /api/state` must answer within 10 seconds of start.
+
+## Provider settings and evidence
+
+- The server reads the environment defaults from `CLAUDE_CONFIG_DIR` and `CODEX_HOME`. Explicit directory options take priority.
+- The server can read `claude agents --json` in the background. Use `--no-agent-list` to skip it.
+- `doctor --json` checks settings and paths without installing hooks. Configuration does not prove that a client runs a hook.
+- `install-codex` backs up the selected hooks file and adds observation commands. `uninstall-codex` removes those commands.
+- `install-codex --approvals` enables Bash and apply_patch reviews. After 90 seconds without a decision, Codex resumes its normal prompt.
+- `check --name NAME -- COMMAND` runs the given command locally. Save its exit code and starting revision for that checkout.
+- A dirty checkout or different revision makes a check stale. Working tree changes do not show who made them.
+- `clear-history` removes decision receipts, Codex observations and local check records. Keep settings, rules, pending actions and transcripts.
 
 ## Live sessions
 
@@ -56,14 +67,13 @@ The server prints one line with its URL. `GET /api/state` must answer within 10 
 ## Transcripts
 
 1. The project folder is `<claude-dir>/projects/<cwd>`, with every character outside A-Z, a-z, and 0-9 replaced by `-`.
-   Example: `/home/x/.claude` becomes `-home-x--claude`.
+   For example, `/work/x/.claude` becomes `-work-x--claude`.
 2. The transcript is `<project folder>/<sessionId>.jsonl`.
-3. If that file is missing, use the newest `.jsonl` file in that project folder that changed after `startedAt`.
-   Skip a file that another live session claims. If no file fits, the transcript is `null`.
+3. If the file is missing, use an unclaimed file only if its records show this session ID. Check the session ID on each record. A recent timestamp alone cannot prove ownership.
 4. On first read, read only the last 2 MB and drop the first partial line.
 5. After that, read only the bytes added since the last read. Keep a half-written last line for the next pass.
 6. Each line is one JSON object. Skip lines that fail to parse.
-7. When a session ends, the server drops its transcript reader, its subagent tracker, and its fallback path, so a long-running server does not grow.
+7. Drop the transcript reader, subagent tracker and fallback path when the session ends.
 
 ## Status
 
@@ -85,7 +95,7 @@ The server prints one line with its URL. `GET /api/state` must answer within 10 
 
 - Every `tool_use` block in an assistant entry is one action: `{"tool", "summary", "desc", "ts_ms", "done", "end_ms", "error"}`.
 - `summary` for Read, Edit, and Write: the basename of `file_path`.
-- `summary` for Bash: the first 80 characters of `command`, after a leading `cd <dir>` followed by `&&`, `;`, or a line break is removed.
+- For Bash, remove a leading `cd <dir>` with `&&`, `;` or a line break. Use the first 80 remaining characters as `summary`.
 - `desc` for Bash: the `description` input, at most 120 characters. Otherwise an empty string. The page shows `desc` first when it exists.
 - `summary` for other tools: `pattern` for Grep and Glob, `description` for Agent, `url` for WebFetch, `query` for WebSearch, `to` for SendMessage, `skill` for Skill. Otherwise an empty string.
 - `done` is true when a later user entry has a `tool_result` with the same `tool_use_id`. `end_ms` is that entry's time. `error` is the result's `is_error`.
@@ -104,14 +114,14 @@ The server prints one line with its URL. `GET /api/state` must answer within 10 
 4. The caller is the parent session, or the subagent whose transcript holds the Agent call with this `toolUseId`. That nested subagent gets `parent_agent_id` and `depth` 2.
 5. Completion notices are `<task-notification>` blocks. Read them from user entries, `queue-operation` rows (`content`), and `attachment` rows of type `queued_command` (`prompt`).
 6. `state` is `done` when one of these holds:
-   - `requestShape` is `background`. The caller has a notice whose `<task-id>` is the agent ID, or whose `<tool-use-id>` is `toolUseId`. Its `<status>` is `completed`, `failed`, or `killed`. The notice is no more than 5 seconds older than the subagent's newest entry. An older notice belongs to an earlier run that was resumed since.
+   - For `background`, match the caller notice by `<task-id>` or `<tool-use-id>` against the agent ID or `toolUseId`. Accept `completed`, `failed` and `killed`. Ignore notices more than 5 seconds before the newest subagent entry. They can belong to a prior run.
    - `requestShape` is not `background`. The caller has a `tool_result` for `toolUseId`. An `is_error` result gives the outcome `failed`.
    - Its own last assistant entry has `stop_reason` `end_turn`, and its file did not change for 120 seconds.
    - Its newest entry after its last assistant entry is a user entry that starts with `[Request interrupted`. The outcome is `killed`.
    - Its file did not change for 15 minutes, and it has no open tool call. The outcome is `ended`.
 7. Otherwise `state` is `running`. `outcome` is `completed`, `failed`, `killed`, `ended`, or `null`.
 8. A meta file with `taskKind` `in_process_teammate` is an Agent Teams teammate: `kind` is `teammate`. Its `state` is `running` when its file changed in the last 60 seconds or it has an open tool call. Otherwise it is `idle`. A teammate is never `done`.
-9. Show subagents whose file changed in the last 6 hours, newest first, at most 12 per session. `subagents_total` is the count before that cap.
+9. List the newest 12 subagents per session with file changes in the last 6 hours. Count all matches in `subagents_total`.
 
 ## Codex
 
@@ -122,7 +132,7 @@ The server prints one line with its URL. `GET /api/state` must answer within 10 
 - `source` and `nickname` come from `thread_source` and `agent_nickname` when those columns exist.
 - `parent_thread_id` comes from `thread_spawn_edges` when that table exists. The page nests a Codex subagent thread under its parent.
 - Missing files or tables give an empty list, not an error.
-- A database that cannot be read gives an empty list, and the server prints one line to stderr. It prints the same error again only after a different one.
+- On a read error, show the last available data and the error. Log the error once until it changes.
 
 ## API
 
@@ -196,8 +206,8 @@ The page is an enterprise admin portal, in the pattern of LangSmith and Langfuse
 
 - A dark navy sidebar holds Overview, Sessions, Subagents, Activity, Codex, and Rules, plus the connection state.
 - A top bar holds the breadcrumb, search (`/`), the project filter, alerts, and the theme switch.
-- Overview: five KPI tiles, a "Needs attention" table (oldest first), an "Other sessions" table without the attention rows, and a live activity feed.
-- KPI tiles always count every session. Search and the project filter change only the tables, and a chip row shows each active filter with a clear control.
+- Show five counts, oldest decisions first, finished turns, other sessions, recent changes, history and live activity.
+- Apply search and project filters to counts and tables. Show the active filters with controls to clear them.
 - Tool-call counts include subagent calls. The Running tile names stalled sessions and stalled subagents.
 - Sessions: a sortable table with status, current activity, a 30-minute sparkline, subagents, last event, since, context, model, and host.
 - Narrow screens keep the important columns. Context shows from 1400 px wide. Model and host show from 1600 px wide. Below 1600 px, the Context cell shows the model under the token count.
@@ -216,28 +226,28 @@ The page is an enterprise admin portal, in the pattern of LangSmith and Langfuse
 - All media together stay under 10 MB.
 - Rows show the end of the last paragraph of `last_message`. The drawer shows the full text.
 - Subagents: one group per session, with the session's badge in the group header and "N of M shown" when the cap cuts rows. The header's "N working" counts working subagents and working teammates. Columns: status, subagent, started, duration, tool calls, last action, and model. The subagent title is its task (`description`). Its name, type, and parent subagent go below.
-- Activity: tool calls per minute with a y-axis, and an event log table with time, source, tool, target, duration, and status.
+- Chart calls per minute with a vertical scale. List event time, source, tool, target, duration and status.
 - Codex: status badges, and subagent threads nested under their parent thread.
-- A click on a session row opens a drawer with tabs: Timeline (latest request, full latest reply, tool calls), Trace (one bar per tool call and per subagent on a shared clock), Subagents, and Details.
+- Open Timeline, Trace, Subagents and Details in the session panel. Show the latest request, reply and calls. Plot each call and subagent on one time scale.
 - A click on a subagent row opens that subagent's drawer: task, result, model, duration, tool calls, and its own timeline.
 - Status badges use short labels: Needs input, Awaiting approval, Stalled, Running, Idle, Parked.
-- "Parked" is a finished turn older than 6 hours. "Stalled" is a busy session with no event from the session or its running subagents for 10 minutes.
+- A busy session stalls after 10 minutes without activity from it or its running subagents.
 - Subagent badges: Running, Stalled (no file change for 30 minutes), Done, Failed, Killed, Ended, and Teammate working or idle.
 - Labels are short. Each badge, number, and button has a one-line tooltip.
 - Light and dark themes. Rust marks only what needs the user. No emoji.
-- The theme follows the system's `prefers-color-scheme` until the user picks one. Only a pick is saved.
+- Follow `prefers-color-scheme` until the user chooses a theme. Save only the user’s choice.
 - The theme button names the theme it switches to: "Switch to dark" or "Switch to light".
 - The Overview starts with one sentence, in an element with class `lede`, that says what the page is for.
 - With no session and no filter, the session tables say "No Claude Code sessions found. Start one, or run agentforeman demo to see sample sessions." They never say "No sessions match" then.
 - The tab title is "AgentForeman".
 - The page updates live from `/api/events`. The tab title starts with the "Needs attention" count.
-- Keys: `j` and `k` move, `Enter` opens the drawer, `o` opens VS Code, `/` searches, `Esc` closes. `Enter` on a focused button or link only presses that control. `Esc` in the search box clears the search.
+- Use `j` and `k` to move, `Enter` to open and `o` to open VS Code. Use `/` to search and `Esc` to clear search or close the panel. On a button or link, `Enter` activates only that control.
 - Rows keep their place through live updates, so a click lands on the row you aimed at. By default, sessions sort by state, then by the time they entered that state, oldest first. Subagents sort by start, newest first, and Subagents groups by their newest subagent start.
-- A live update keeps keyboard focus, scroll positions, and the open drawer tab. It waits while the pointer is down or text is selected on the page.
+- Keep focus, scroll position and the open tab on refresh. Pause updates while users press the pointer or select text.
 
 ## Controls
 
-Four hooks connect sessions to the server. They live in `agentforeman/agentforeman_hook.py`, and `agentforeman install` copies the file to `<control-dir>/hooks/` and adds four entries to `~/.claude/settings.json`. Every entry command contains `agentforeman-hook`, so the uninstaller finds it. Running sessions reload `~/.claude/settings.json`, so they get the controls without a restart.
+The installer copies `agentforeman/agentforeman_hook.py` to `<control-dir>/hooks/`. It adds four entries to `$HOME/.claude/settings.json`. Each command has the marker `agentforeman-hook` for removal. Claude Code can reload the settings in a running session.
 
 The hook file imports only the Python standard library, because it runs alone from the control folder. Its folder comes from `AGENTFOREMAN_HOME`, and the permission grace time from `AGENTFOREMAN_PERMISSION_GRACE_S`.
 
@@ -278,8 +288,8 @@ A file whose `pid` process is gone is stale. The server ignores it and deletes i
 1. Claude Code runs the PermissionRequest hook when a permission dialog opens. The local dialog stays open while the hook runs, and the first answer wins.
 2. The hook waits 1.5 seconds, then writes its request file. Another hook that allows at once, such as an auto-approver, wins before the file exists.
 3. The hook checks for its decision file every 0.3 seconds. On a decision it prints `{"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": {"behavior": ..., "message": ...}}}`, deletes both files, and exits.
-4. When you answer in VS Code or the terminal, Claude Code ends the hook, and the hook deletes its request file.
-5. An answer in the Claude app (Remote Control) does not end the hook. So the hook finds its tool call in the transcript: the newest `tool_use` row with the same tool name and input, in the subagent's own transcript for a subagent. When a `tool_result` for that call appears, the hook deletes its request file and exits 0 with no output. It also exits when its parent process changes.
+4. An answer in VS Code or the terminal ends the hook. The hook deletes its request file.
+5. A Remote Control answer can leave the hook running. Use an explicit tool ID or a unique matching call in the correct transcript. Use the subagent’s own transcript for its calls. On a matching result, delete the request and exit 0 without output. Exit if the parent process changes.
 6. `POST /api/approve` takes `{"request_id", "behavior": "allow" or "deny", "message"}`. It writes the decision only for a live request. Otherwise it returns 404.
    The first answer wins. The server creates the decision file only when none exists, so a second answer returns 404 and changes nothing.
 
@@ -288,27 +298,27 @@ A file whose `pid` process is gone is stale. The server ignores it and deletes i
 1. The reply hook is a Stop hook with `asyncRewake: true`, so it runs in the background and the session stays idle.
 2. It writes its waiting file, then checks every second for a reply file for its session.
 3. On a reply it deletes the reply file, writes the text to stderr, and exits 2. Claude Code wakes the model and shows the text as Stop hook feedback.
-4. It exits 0 without a reply when the transcript gains a user or assistant entry, when a newer reply hook of the same session takes over the waiting file, when its parent process ends, or after 6 hours.
+4. Exit 0 without a reply after 6 hours or if the parent ends. Exit on a new user or assistant entry or a newer reply hook for the session.
 5. `POST /api/reply` takes `{"session_id", "text"}`. It writes the reply only when the session has a live waiting file. Otherwise it returns 409.
 6. The model sees: `Reply from the user, sent from AgentForeman:` followed by the text.
 
 ### Stop a subagent
 
-1. The stop hook is the PreToolUse hook, mode `pre`. Its command first checks `stop/.any` and `notes/.any` in the shell, and exits 0 when both are missing, in about 6 ms. Python starts only while a stop or a note is pending.
+1. The PreToolUse hook in `pre` mode checks `stop/.any` and `notes/.any` in the shell. If both are missing, exit 0 without starting Python.
 2. Each hook call carries `agent_id` when a subagent makes the call. A call from an agent with a stop file gets `permissionDecision: deny` and a reason that tells it to stop and report.
 3. The subagent ends its turn at its next tool call. A command that already runs keeps running until it ends.
-4. `POST /api/stop` takes `{"session_id", "agent_id"}` for a running subagent of a live session. The server deletes the stop file when the subagent is done, or after 6 hours.
+4. `POST /api/stop` takes `{"session_id", "agent_id"}` for a running subagent. Delete the stop file after 6 hours or when the subagent finishes.
 
 ### State
 
-- Each agent gets `approval` (the live request or `null`), `reply_ready` (a live waiting file), `reply_pending` (a reply not yet delivered, or `null`), `controls` (the hooks are installed), and `remote_url` (`https://claude.ai/code/<bridgeSessionId>` when the registry has one).
+- Return the oldest `approval`, `reply_ready`, `reply_pending`, `controls` and `remote_url`. Use `null` for absent requests or replies. Use `https://claude.ai/code/<bridgeSessionId>` for a registry bridge.
 - Each subagent gets `stop_requested`.
-- `controls_installed` is set when `installed.json` exists. Its `current` is true when the installed hash matches `agentforeman/agentforeman_hook.py`. The server hashes the file again when it changes, so an update and a new install show as current without a restart.
+- Read `controls_installed` from `installed.json`. Check `current` against the package hook hash after each change. For `verified`, check the installed copy and settings entries.
 - A live approval request sets the session status to `waiting` with `status_guess` false.
 
 ### Page
 
-- An approval shows the tool and command with Approve and Deny, in the Needs attention table and at the top of the session panel.
+- The queue lists each waiting call. Review opens its command or diff. An incomplete preview needs the original client.
 - A session with `reply_ready` shows a reply box in its panel and a Reply button in the attention table. After you send, the box clears at once, and the panel shows "Sent" until the hook delivers the text.
 - A running subagent shows a Stop button in its panel and on the Subagents page. The first click asks to confirm. A stopped subagent shows the badge Stopping until it ends.
 - Each session panel links to its Remote Control page as "Open in Claude app", which works for sessions without controls.
@@ -316,7 +326,7 @@ A file whose `pid` process is gone is stale. The server ignores it and deletes i
 
 ## Foreman
 
-The foreman controls change a run while it works: a steering note, a stop for a whole session, and a flag for a loop. This section also covers frame blocking, the whole command on an approval, safe escaping, and split-pane teammates. The second release adds the approval diff and rule key, "Approve all", "Always allow" rules, and the same-file guard.
+Steering notes and stops take effect at the next tool call. Review commands and diffs before approving them.
 
 ### Frame blocking
 
@@ -327,7 +337,7 @@ The foreman controls change a run while it works: a steering note, a stop for a 
 ### The whole command on an approval
 
 - `approval.detail` holds the whole stored command, file path, or URL. The server does not cut it.
-- The permission hook keeps at most 4000 characters of each input string. `approval.detail_cut` is true when the detail has 4000 characters or more, because then the hook probably cut it.
+- Keep at most 4000 characters per input string. Flag incomplete input and details of 4000 characters or more with `approval.detail_cut`.
 - The Needs attention row shows the command itself, in monospace on one line with an ellipsis. Its tooltip holds the whole text. The description shows below it.
 - The panel's `.ap-cmd` shows the whole command with its line breaks. When `detail_cut` is true, the panel says that the hook stored only the first 4000 characters.
 
@@ -341,15 +351,15 @@ The foreman controls change a run while it works: a steering note, a stop for a 
 2. A team counts only when its `leadSessionId` is a live session. The teams of a dead lead show nowhere.
 3. Each member whose `backendType` is not `in-process` is a split-pane (tmux) teammate. It runs as its own claude process.
 4. Its transcript is a top-level `<project folder>/<uuid>.jsonl` in the project folder of the member's `cwd`. Its rows carry `teamName` and `agentName`.
-5. To find it, read only the first 64 KB of each file that changed after `joinedAt`. A file that matched stays matched. A file that did not match is read again only when its mtime changes, and never when its first 64 KB were already full. A member without a transcript does not show.
-6. Process liveness comes from at most one `ps -axo pid=,command=` call per tick. The list is kept 3 seconds, but a new teammate gets a fresh list. A teammate lives when a command line holds `--agent-id <name>@<team>` and `--parent-session-id <lead>`.
+5. Read the first 64 KB of each file that changed after `joinedAt`. Keep matches. Retry a shorter unmatched file only after its mtime changes. Omit members without transcripts.
+6. Call `ps -axo pid=,command=` at most once per tick. Cache for 3 seconds and refresh for new teammates. Match both `--agent-id <name>@<team>` and `--parent-session-id <lead>`.
 7. `state` is `running` when the process lives and the transcript changed in the last 60 seconds or has an open tool call. It is `idle` when the process lives otherwise. It is `done` with `outcome` `ended` when no process runs.
 8. The teammate goes into its lead's `subagents` list, in the same shape as other subagents, plus `"backend": "tmux"`:
    - `kind` is `teammate`, and `agent_id` is the stem of its transcript, which is also its session id.
    - `name` is the member name. `description` is the first line of the member `prompt`, at most 200 characters.
    - `model` and `agent_type` come from the member. `started_ms` comes from `joinedAt`.
    - `tool_calls`, `last_action`, `recent_actions`, `last_message`, `activity`, `updated_ms`, and `note` come from its transcript and notes, as for a subagent.
-9. A teammate transcript never shows as a session of its own, and the transcript fallback never claims it. This holds also when its lead died: a live session whose transcript head carries the team and name of a split-pane member of any team does not show.
+9. Exclude teammate transcripts from the session list and transcript fallback. Match the team and member in the transcript even after the lead exits.
 10. Working teammates count in the Running tile's subagent count. Search covers them.
 11. Hooks run inside the teammate's own process with its own `session_id` and no `agent_id`. So a steer or stop for a split-pane teammate is a main-thread note or a session stop keyed by its `agent_id`.
 12. A permission request from a split-pane teammate shows on its lead, with the teammate's `agent_id`. So the panel says which teammate asks.
@@ -358,7 +368,7 @@ The foreman controls change a run while it works: a steering note, a stop for a 
 
 1. `POST /api/steer` takes `{"session_id", "agent_id", "text"}`. `agent_id` is optional. The route needs the token, host, and origin checks of every POST.
 2. It returns 404 for an unknown session or subagent, and 400 for empty text.
-3. It returns 409 when the target runs no tool call: a session whose registry `status` is not `busy`, or a subagent whose `state` is not `running`.
+3. Return 409 unless the session has `status` of `busy` or the subagent has `state` of `running`.
 4. It writes `<control-dir>/notes/<agent_id or session_id>.json` = `{"id", "session_id", "agent_id", "text", "at_ms"}`. `agent_id` is `null` for the main thread. The text has at most 4000 characters. A newer note for the same target replaces the old one.
 5. `notes/.any` exists while any note waits, as `stop/.any` does for stops.
 6. The `pre` hook hands over a note at the next PreToolUse call of the matching thread:
@@ -369,7 +379,7 @@ The foreman controls change a run while it works: a steering note, a stop for a 
 9. The hook moves the note aside before it reads it, so two parallel calls cannot both get it. Then it deletes the note and writes `notes/delivered/<key>.json` = `{"id", "delivered_ms"}`.
 10. `/api/state` gives each session and subagent `"note": {"pending", "text", "at_ms", "delivered_ms"}`. After a delivery, `text` and `at_ms` come from the server's memory, so they are `null` after a server restart.
 11. The server removes a main-thread note when the session's turn ends (registry `status` is not `busy`). It removes a subagent note when that subagent is done.
-12. It removes the note of a split-pane teammate when its process ends, or when the teammate's own registry entry has a `status` other than `busy`.
+12. Remove a split-pane note when the process ends or the teammate’s registry status leaves `busy`.
 13. The server also removes any note older than 6 hours, and delivery receipts older than 1 hour.
 
 ### Stop a whole session
@@ -379,8 +389,8 @@ The foreman controls change a run while it works: a steering note, a stop for a 
 3. Otherwise it writes `stop/session-<session_id>.json` = `{"session_id", "at_ms"}` and sets `stop/.any`.
 4. `/api/state` gives each session `stop_requested`.
 5. On a main-thread call of that session, the `pre` hook prints `{"continue": false, "stopReason": "The user stopped this session from AgentForeman."}` and deletes the file. So the stop works once.
-6. On a subagent call of that session, the hook denies the call with the subagent stop reason, until the main-thread call uses the stop. Split-pane teammates are sessions of their own, so the lead's stop does not reach them.
-7. The server deletes the session stop when the turn ends, and when `POST /api/reply` succeeds for that session, because a reply wakes the session.
+6. Deny subagent calls with the subagent stop reason until the main thread consumes the stop. A lead’s stop does not affect separate teammate sessions.
+7. Delete the session stop at turn end or after a successful `POST /api/reply` for that session.
 8. A stop for a split-pane teammate writes `stop/session-<its agent_id>.json`. It needs `state` `running`, else 409. The server deletes it as it deletes the teammate's note.
 9. A subagent stop works as before.
 
@@ -397,7 +407,7 @@ The foreman controls change a run while it works: a steering note, a stop for a 
 ### Repeat flag
 
 - `/api/state` gives each session and subagent `"repeating": {"tool", "target", "count"}` or `null`. Each session also gets `last_action`, its newest action or `null`, as a subagent does.
-- It is set when at least 4 of the last 8 tool calls share the same tool and target. The target is the action `summary`. A call with an empty summary never counts.
+- Flag a repeat when 4 of the last 8 calls share a tool and full target. Ignore empty targets.
 - The page shows a `.flag-repeat` chip in the session row and in the panel, for example "Repeating: Read config.toml x5". Its tooltip suggests a steer note.
 
 ### Page
@@ -407,7 +417,7 @@ The foreman controls change a run while it works: a steering note, a stop for a 
 - The panel of a running subagent or teammate holds the same box, keyed by its `agent_id`.
 - After a send, the panel shows `.steer.sent` with "Waits for its next tool call", then "Delivered at <time>".
 - An idle session shows no steer box. Without current controls, the box says how to install them.
-- The panel of a busy session holds `[data-stop-session=<session id>]` when the controls are installed. With an older hook, its tooltip says to run the installer again, because an older hook never reads a session stop.
+- Show `[data-stop-session=<session id>]` for a busy session with controls. Prompt the user to update obsolete hooks.
 - The first click changes its text to "Confirm stop" for 4 seconds. The second click stops the session, the same as the subagent Stop button.
 - A running split-pane teammate has a Stop button, like a subagent. Its badges are "Teammate · working", "Teammate · idle", "Teammate · ended", and "Stopping".
 - Teammates show on the panel's Subagents tab and on the Subagents page, marked "split pane".
@@ -436,16 +446,14 @@ The foreman controls change a run while it works: a steering note, a stop for a 
 3. A part of one word gives `Bash(<word>)`. For example `cd /work/beta && CI=1 npm test -- --watch` gives `Bash(npm test)`.
 4. Edit, Write, MultiEdit, and NotebookEdit give `<Tool>(<file_path>)`. NotebookEdit uses `notebook_path` when `file_path` is missing.
 5. WebFetch gives `WebFetch(<host>)`. Any other tool gives `<Tool>`.
-6. Each approval also gets `"rule_ok"`: true when the key is a valid rule. Only then the card shows "Always allow".
+6. Show Create rule for eligible Claude commands when `rule_ok` is true.
 7. `rule_key`, the Bash split, `rule_valid`, and the matcher live in `agentforeman/agentforeman_hook.py`. The server imports that file through `agentforeman/rulelib.py`.
 
-### Approve all
+### Review similar calls
 
-1. Each approval gets `"similar"`: the number of other live, unanswered requests in any session with the same rule key.
-2. The key need not be a valid rule. Two waiting `Task` calls count, and so do two `mcp__x__y` calls.
-3. A Bash key names only the start of a command. So `npm test && git push` counts under `Bash(npm test)`, and the button tooltip says so.
-4. `POST /api/approve` takes `"similar": true`. It answers the named request and every counted request with the same behavior.
-5. It returns `{"ok": true, "count": N}`, where N counts the named request too. Without `similar`, N is 1.
+The page lists each eligible call with the same rule key and provider. The key groups commands with different arguments. Show the complete input for each request and allow the user to omit any item.
+
+The client submits only the chosen request IDs and revisions. The server checks the exact input and live hook for each choice. New arrivals stay pending. A missing or changed request gets its own result. Reject `similar: true`.
 
 ### Rules on the page side
 
@@ -466,7 +474,7 @@ The foreman controls change a run while it works: a steering note, a stop for a 
 13. The prefix has no `..` or `.` part and no `//`. For example `Edit(/work/beta/src/)`.
 14. WebFetch needs a host name, for example `WebFetch(docs.python.org)`. Grep, Glob, LS, and WebSearch stand alone, without an argument.
 15. Every other rule returns 400, for example `Bash`, `Edit`, `Edit(/)`, `Bash(sudo apt install)`, and `Nonsense(x)`.
-16. The server counts each allow through `POST /api/approve` under the request's rule key in `<control>/approvals.json`. Denials never count.
+16. Count individual Claude allows toward a rule suggestion. Exclude batches, Codex calls and denials.
 17. `/api/state` gives `"rules": {"enabled", "items", "suggestions", "recent"}`.
 18. `items`: `[{"rule", "added_ms", "hits"}]`. `hits` counts the `auto.jsonl` lines for that rule.
 19. `suggestions`: `[{"rule", "approvals"}]` for each key with 3 or more allows that is a valid rule and not yet a rule.
@@ -515,7 +523,7 @@ A bare `$`, a backslash, and these variable names close ways to run other code u
 8. A file is in `shared_files` when another live session also edited it in the last 30 minutes. The list is empty otherwise.
 9. `/api/state` gives `"guard": {"mode"}` at the top level.
 10. `<control>/guard.json` = `{"mode": "off" | "warn" | "block"}`. The default is `warn`.
-11. `POST /api/guard` takes `{"mode"}` and returns 400 for any other value. It needs the token, host, and origin checks.
+11. `POST /api/guard` takes `{"mode"}`. Check host, origin and token. Return 400 for an invalid mode.
 12. The server keeps `<control>/edits.any` while the mode is not off and some live session edited a file.
 
 ### Same-file guard on the hook side
@@ -532,17 +540,17 @@ A bare `$`, a backslash, and these variable names close ways to run other code u
 ### Page for the second release
 
 - The approval card shows the diff in `.ap-diff`. Added lines are green, and removed lines are rust.
-- When there is no diff, the card shows `diff_note`.
-- `[data-approve-similar]` shows when `similar` is more than 0. Its text is "Approve all N", and N counts this call too.
-- The first click changes the text to "Confirm: approve all N" for 4 seconds. The second click sends the request.
-- `[data-always-allow]` reads "Always allow <rule key>". It shows only when `rule_ok` is true.
-- Always allow adds the rule. The call on the card still waits for Approve or Deny.
+- If the card cannot show a complete edit, display `diff_note` and direct the user to the original session.
+- `[data-approve-similar]` opens the list of matching requests for review.
+- Send the checked IDs and revisions when the user clicks Approve selected.
+- `[data-always-allow]` opens Create rule. The user can set scope, expiry and observation.
+- Creating a rule leaves the original request pending.
 - While rules are off, the card says that rules are off and links to the Rules page.
 - The sidebar has a Rules entry, route `#rules`. Its pill shows "On" while rules are on.
 - The Rules page holds the switch `[data-rules-enabled]`, off by default.
 - Next to the switch, one sentence says that rules approve calls even while the server does not run.
-- The page lists the rules with hits and a Remove button, and a box to type a new rule.
-- It lists the suggestions with an Add button, and the recent calls that rules allowed.
+- Show each rule’s mode, scope, expiry and hits. Remove only the rule the user chose.
+- Show suggested rules and separate rule matches from automatic approvals.
 - The page also holds the guard mode: Off, Warn, or Block, with one sentence for the mode in use.
 - The Overview shows a `.shared-files` panel while any session has a shared file. It lists each file and its sessions.
 - The session panel shows a "Shared files" chip when that session has a shared file.

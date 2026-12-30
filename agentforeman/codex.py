@@ -191,11 +191,22 @@ def observe(folder, data, approvals):
         "turn": safe_id(data.get("turn_id")),
         "tool": safe_id(data.get("tool_name")),
     }
+    previous = read_json(path)
+    row["results"] = previous.get("results", []) if isinstance(previous, dict) else []
     if event == "PostToolUse":
         response = data.get("tool_response")
         code = response.get("exit_code") if isinstance(response, dict) else None
         row["exit_code"] = code if type(code) is int else None
         row["call"] = safe_id(data.get("tool_use_id"))
+        row["results"] = [
+            {
+                "at_ms": row["updated"],
+                "call": row["call"],
+                "tool": row["tool"] or "Tool",
+                "exit_code": row["exit_code"],
+            },
+            *row["results"][:19],
+        ]
     write_json(path, row)
     if event == "PermissionRequest" and approvals:
         permission(folder, data, sid)

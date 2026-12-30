@@ -3,6 +3,7 @@
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import threading
 import time
@@ -66,6 +67,23 @@ def doctor(args):
             if path.is_dir() and os.access(path, os.R_OK | os.X_OK)
             else "missing",
         }
+    db = cx / "state_5.sqlite"
+    health = "missing"
+    if db.is_file():
+        try:
+            connection = sqlite3.connect(
+                db.as_uri() + "?mode=ro&immutable=1", uri=True, timeout=1
+            )
+            try:
+                connection.execute(
+                    "SELECT id,title,cwd,model,updated_at_ms,archived FROM threads LIMIT 0"
+                )
+                health = "ok"
+            finally:
+                connection.close()
+        except sqlite3.Error:
+            health = "error"
+    results["Codex history"] = {"status": health, "path": str(db)}
     for name in ("claude", "codex"):
         status, detail = inspect_install(folder, claude, name)
         results[name + " hooks"] = {"status": status, "detail": detail}
@@ -158,6 +176,7 @@ class IntegratedCollector(Collector):
         self.next_poll = 0
         self.feed = ("disabled", "Using the session registry.", [], 0)
         self.next_install = 0
+        self.results = {}
 
     def poll(self):
         try:
@@ -232,6 +251,8 @@ class IntegratedCollector(Collector):
                         "updated": reqs[0]["created_ms"],
                     },
                 )
+        latest = max((r["updated"] for r in rows.values()), default=None)
+        state["sources"]["codex_hooks"]["last_event_ms"] = latest
         for entry in rows.values():
             event = entry.get("event")
             updated = entry["updated"]
@@ -243,7 +264,9 @@ class IntegratedCollector(Collector):
                 if finished or event == "SessionStart"
                 else "busy"
             )
-            agent = self._agent({**entry, "status": status}, None, None, at)
+            agent = self._agent(
+                {**entry, "status": status, "provider": "codex"}, None, None, at
+            )
             agent.update(
                 provider="codex",
                 kind="codex",
@@ -271,12 +294,40 @@ class IntegratedCollector(Collector):
             agent["changes"] = [
                 {"at_ms": updated, "kind": "hook", "label": label.strip()}
             ]
+            for fact in entry.get("results", []):
+                code = fact.get("exit_code")
+                if event != "PostToolUse" or fact["at_ms"] != updated:
+                    outcome = "output received" if code is None else f"exit {code}"
+                    agent["changes"].append(
+                        {
+                            "at_ms": fact["at_ms"],
+                            "kind": "hook",
+                            "label": f"{fact['tool']} · {outcome}",
+                        }
+                    )
+                if fact.get("call") and type(code) is int:
+                    for receipt in state["history"]:
+                        if (
+                            receipt.get("provider") == "codex"
+                            and receipt.get("session_id") == entry["sessionId"]
+                            and receipt.get("tool_use_id") == fact["call"]
+                            and receipt.get("tool") == fact["tool"]
+                            and receipt["at_ms"] <= fact["at_ms"]
+                        ):
+                            receipt.update(
+                                result="success" if code == 0 else "error",
+                                result_ms=fact["at_ms"],
+                            )
             state["agents"].append(agent)
             state["approvals"].extend(agent["approvals"])
             state["counts"][agent["status"]] += 1
 
     def snapshot(self):
-        if time.monotonic() >= self.next_install:
+        installed = (self.folder / "installed.json").is_file()
+        if time.monotonic() >= self.next_install or installed != getattr(
+            self, "installed", None
+        ):
+            self.installed = installed
             self.installations = {
                 p: inspect_install(self.folder, self.claude, p)
                 for p in ("claude", "codex")
@@ -296,6 +347,20 @@ class IntegratedCollector(Collector):
                 for agent in state["agents"]:
                     agent["controls"] = False
         self.observations(state)
+        # A matching result can outlive the live transcript in this server.
+        previous = self.results
+        self.results = {}
+        for record in state["history"]:
+            key = (
+                record.get("provider"),
+                record.get("session_id"),
+                record.get("request_id"),
+            )
+            if record.get("result"):
+                self.results[key] = (record["result"], record["result_ms"])
+            elif key in previous:
+                self.results[key] = previous[key]
+                record["result"], record["result_ms"] = previous[key]
         if not self.demo:
             self.workspaces.attach(state["agents"])
         return state

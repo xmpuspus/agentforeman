@@ -64,11 +64,16 @@ class Pointer:
         for _ in range(3):
             el = self.page.locator(selector).first
             try:
-                el.scroll_into_view_if_needed(timeout=3000)
-                box = el.bounding_box(timeout=3000)
+                box = el.evaluate(
+                    """el => {
+                    el.scrollIntoView({block:'nearest',inline:'nearest'});
+                    return el.getBoundingClientRect().toJSON();
+                }""",
+                    timeout=3000,
+                )
             except PlaywrightError:
                 box = None
-            if box:
+            if box and box["width"] and box["height"]:
                 return box
             self.page.wait_for_timeout(50)
         raise RuntimeError(f"{selector} has no box")
@@ -84,9 +89,7 @@ class Pointer:
 
     def click(self, selector, dx=0.5, dy=0.5, pause=900):
         self.to(selector, dx, dy)
-        self.page.mouse.down()
-        self.page.wait_for_timeout(90)
-        self.page.mouse.up()
+        self.page.locator(selector).first.click(delay=70, timeout=6000)
         self.page.wait_for_timeout(pause)
 
 
@@ -99,7 +102,8 @@ def go(page, route):
 
 def open_session(p, sid, panel="#content", pause=900):
     """Opens a session's panel from its row."""
-    p.click(f"{panel} tr[data-sid='{sid}'] td:nth-child(2)", dx=0.35, pause=200)
+    target = "[data-review]" if panel == ".panel.attn" else "td:nth-child(2)"
+    p.click(f"{panel} tr[data-sid='{sid}'] {target}", dx=0.35, pause=200)
     p.page.wait_for_selector(f"#drawer:not([hidden]) [data-copy='{sid}']")
     p.page.wait_for_timeout(pause)
 
@@ -149,13 +153,15 @@ def scene_approve_similar(page, base, p):
     page.wait_for_selector("#drawer [data-confirm-batch]", state="detached")
     page.wait_for_timeout(900)
     page.keyboard.press("Escape")
+    page.keyboard.press("Escape")
     page.wait_for_timeout(300)
     # Both sessions run their evals, then come back with their result.
     for sid in ("demo-features", "demo-scam"):
         page.wait_for_selector(
             f".sessions tr[data-sid='{sid}'] .badge.b-done", timeout=12000
         )
-    page.wait_for_timeout(2200)
+    p.to(".sessions tr[data-sid='demo-scam'] .badge.b-done")
+    page.wait_for_timeout(1800)
 
 
 def scene_steer(page, base, p):
@@ -176,7 +182,7 @@ def scene_steer(page, base, p):
     p.to("#drawer .timeline li:has-text('staging data')", dx=0.4)
     page.wait_for_timeout(1300)
     # The reply has no tooltip, so the pointer can rest there and hide nothing.
-    p.to("#drawer .msg:nth-of-type(2)", dx=0.85, dy=0.5)
+    p.to("#drawer .msg:has-text('Latest reply')", dx=0.85, dy=0.5)
     page.wait_for_timeout(1500)
 
 
@@ -209,7 +215,7 @@ def scene_guard(page, base, p):
     open_session(p, "demo-features", ".panel.attn", pause=600)
     p.to("#drawer .d-flags", dx=0.2)
     page.wait_for_timeout(1200)
-    p.to("#drawer .msg:nth-of-type(2)", dx=0.5, dy=0.6)
+    p.to("#drawer .msg:has-text('Latest reply')", dx=0.5, dy=0.6)
     page.wait_for_timeout(2000)
     # Newest first: make eval, the quick training run, the edit, then the Read after the warning.
     p.to("#drawer .timeline li:nth-child(4)", dx=0.4)

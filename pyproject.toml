@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "agentforeman"
 dynamic = ["version"]
-description = "Approve, steer, and stop every Claude Code agent from one page."
+description = "Review Claude Code and Codex requests and follow local agent activity on your Mac."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"

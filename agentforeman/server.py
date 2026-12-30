@@ -389,6 +389,15 @@ class Handler(BaseHTTPRequestHandler):
             )
         # The deep link would resume a terminal session inside VS Code too, and two
         # live copies of one session mix up its transcript.
+        if (
+            agent.get("provider") == "codex"
+            or agent.get("entrypoint") == "hook"
+            or (agent.get("source") == "claude agents" and not agent.get("entrypoint"))
+        ):
+            return self._json(
+                HTTPStatus.CONFLICT,
+                {"error": "Open this session in its original client."},
+            )
         if agent["entrypoint"] == "cli":
             return self._json(
                 HTTPStatus.CONFLICT,

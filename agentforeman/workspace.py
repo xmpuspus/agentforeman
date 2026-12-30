@@ -56,6 +56,7 @@ def inspect_tree(cwd):
             "id": hashlib.sha256(worktree.encode()).hexdigest(),
             "common": common,
             "branch": branch or "detached",
+            "sampled_ms": now_ms(),
             "revision": revision,
             "changed": paths[:200],
             "partial": len(paths) > 200,

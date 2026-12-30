@@ -27,7 +27,7 @@ RESERVED_PORT = 4317
 def parser():
     ap = argparse.ArgumentParser(
         prog="agentforeman",
-        description="Approve, steer, and stop every Claude Code agent from one page.",
+        description="Review Claude Code and Codex requests and follow local agent activity on your Mac.",
     )
     ap.add_argument(
         "--version", action="version", version=f"agentforeman {__version__}"

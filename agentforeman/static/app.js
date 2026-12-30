@@ -150,7 +150,7 @@ function sharedChip(a) {
   const files = a.shared_files || [];
   if (!files.length) return "";
   const names = [...new Set(files.flatMap((f) => f.with.map((w) => w.name)))].join(", ");
-  const tip = `${files.map((f) => f.path).join(", ")}: also edited by ${names} in the last 30 minutes.`;
+  const tip = files.map((f) => `${f.path} · ${f.state === "pending" ? "pending" : "edited"} · ${f.with.map((w) => w.name + (w.state === "pending" ? " (pending)" : " (edited)")).join(", ")}`).join("\n");
   return `<span class="flag-repeat" data-tip="${esc(tip)}">Shared files: ${esc(files.length)}, with ${esc(names)}</span>`;
 }
 
@@ -532,14 +532,17 @@ function kpis(all) {
 // Files that two or more live sessions edited in the last 30 minutes, with every session.
 function sharedPanel(list) {
   const byPath = new Map();
+  const visible = new Set(list.map((a) => a.session_id));
+  const label = (a, state) => a.name + (state === "pending" ? " (pending)" : " (edited)");
   for (const a of list) {
     for (const f of a.shared_files || []) {
       if (!byPath.has(f.path)) byPath.set(f.path, new Map());
       const who = byPath.get(f.path);
-      who.set(a.session_id, a.name);
-      f.with.forEach((w) => who.set(w.session_id, w.name));
+      who.set(a.session_id, label(a, f.state));
+      f.with.filter((w) => visible.has(w.session_id)).forEach((w) => who.set(w.session_id, label(w, w.state)));
     }
   }
+  for (const [path, who] of byPath) if (who.size < 2) byPath.delete(path);
   if (!byPath.size) return "";
   const mode = (S.guard && S.guard.mode) || "warn";
   const guard = { off: "The guard is off.", warn: "The guard warns each session before it edits such a file.", block: "The guard asks you before a session edits such a file." }[mode];
@@ -575,7 +578,7 @@ function catchUpPanel(list) {
 }
 function sourceStatus() {
   const sources = S.sources || {};
-  const entries = [["claude", "Claude Code"], ["codex", "Codex history"], ["codex_hooks", "Codex hooks"]];
+  const entries = [["claude", "Claude Code"], ["claude_cli", "Claude agent list"], ["codex", "Codex history"], ["codex_hooks", "Codex hooks"]];
   if (!entries.some(([key]) => sources[key]) && !stale()) return "";
   const states = { ok: "Connected", missing: "Unavailable", disabled: "Off", partial: "Partial data", error: "Read failed", stale: "Stale" };
   return `<section class="panel source-panel" aria-labelledby="sources-title"><div class="panel-h"><h2 id="sources-title">Sources</h2>${stale() ? '<span class="badge b-error">Data is stale</span>' : ""}</div><ul class="source-list">${entries.filter(([key]) => sources[key]).map(([key, label]) => {
@@ -583,7 +586,7 @@ function sourceStatus() {
     const state = key === "codex_hooks" && source.status === "ok"
       ? (S.agents.some((a) => a.provider === "codex") ? "Events received" : "Configured")
       : Object.hasOwn(states, source.status) ? states[source.status] : source.status;
-    const last = source.last_ok_ms ? `Last successful read ${stamp(source.last_ok_ms)}.` : "";
+    const last = source.last_event_ms ? `Last hook event ${stamp(source.last_event_ms)}.` : source.last_ok_ms ? `Last successful read ${stamp(source.last_ok_ms)}.` : "";
     return `<li><strong>${label}</strong><span class="source-state">${esc(state)}</span><span class="muted">${esc(source.detail || "")}${last ? ` ${esc(last)}` : ""}</span></li>`;
   }).join("")}</ul></section>`;
 }
@@ -769,9 +772,11 @@ const CODEX = {
   interrupted: ["Interrupted", "b-idle", "The last turn was stopped."],
   inProgress: ["In progress", "b-running", "The last turn still runs."],
 };
+function filteredThreads() {
+  return (S.codex || []).filter((x) => (!filt.project || x.cwd === filt.project) && (!filt.q || `${x.title} ${x.cwd} ${x.nickname}`.toLowerCase().includes(filt.q)));
+}
 function viewCodex() {
-  const history = S.codex || [];
-  const t = history.filter((x) => (!filt.project || x.cwd === filt.project) && (!filt.q || `${x.title} ${x.cwd} ${x.nickname}`.toLowerCase().includes(filt.q)));
+  const t = filteredThreads();
   const source = S.sources?.codex;
   const live = agents().filter((a) => a.provider === "codex");
   const header = `${chips()}${live.length ? attentionPanel(live) : ""}`;
@@ -860,6 +865,7 @@ function workspaceDetails(a) {
   if (!w) return "";
   const pathList = (paths) => `<ul>${paths.map((path) => `<li><code>${esc(path)}</code></li>`).join("")}</ul>`;
   return `<section class="detail-section"><h4>Working tree</h4><p class="muted">${esc(w.branch || "Detached HEAD")}${w.revision ? ` · ${esc(w.revision.slice(0, 12))}` : ""}</p>${w.partial ? '<p class="muted">Some changed paths are outside this view.</p>' : ""}
+    ${w.sampled_ms ? `<p class="muted">Git state at ${esc(stamp(w.sampled_ms))}</p>` : ""}
     ${(w.changed || []).length ? `<h5>Changed paths</h5>${pathList(w.changed)}<p class="muted">The working tree does not show which agent made each change.</p>` : ""}
     ${(w.overlap || []).length ? `<h5>Potential merge overlap</h5>${pathList(w.overlap)}` : ""}
     ${(w.checks || []).length ? `<h5>Revision checks</h5><ul>${w.checks.map((check) => `<li>${esc(check.name)} · ${esc(check.status)}${check.revision && w.revision !== check.revision ? " · different revision" : ""}</li>`).join("")}</ul>` : ""}</section>`;
@@ -924,17 +930,18 @@ function render() {
   const list = agents();
   $("#page-title").textContent = TITLES[route];
   document.querySelectorAll("#nav a").forEach((el) => el.classList.toggle("on", el.dataset.route === route));
-  const need = queue(S.agents).length;
+  const need = queue(list).length;
   $("#sample-banner").hidden = !S.demo;
   const navS = $("#nav-sessions");
-  navS.textContent = S.agents.length;
+  navS.textContent = list.length;
   navS.classList.toggle("attn", need > 0);
-  navS.dataset.tip = `${S.agents.length} live sessions${need ? `, ${need} need attention` : ""}.`;
-  const allSubs = S.agents.flatMap((a) => a.subagents || []);
+  navS.dataset.tip = `${list.length} sessions · ${need} decisions`;
+  const allSubs = list.flatMap((a) => a.subagents || []);
   $("#nav-subagents").textContent = allSubs.length || "";
   $("#nav-subagents").dataset.tip = `${allSubs.length} subagents in the last 6h, ${allSubs.filter(isWorkingSub).length} working.`;
-  $("#nav-codex").textContent = (S.codex || []).length || "";
-  $("#nav-codex").dataset.tip = `${(S.codex || []).length} Codex threads changed in 48h.`;
+  const threadCount = filteredThreads().length;
+  $("#nav-codex").textContent = threadCount || "";
+  $("#nav-codex").dataset.tip = `${threadCount} Codex threads changed in 48h.`;
   const rules = S.rules || NO_RULES;
   $("#nav-rules").textContent = rules.enabled ? "On" : "";
   $("#nav-rules").dataset.tip = `Rules are ${rules.enabled ? "on" : "off"}. ${rules.items.length} rules.`;

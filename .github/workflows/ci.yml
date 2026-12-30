@@ -28,3 +28,5 @@ jobs:
         run: ruff format --check .
       - name: Test
         run: pytest -q
+      - name: Check the installed wheel
+        run: python tests/release_wheel_check.py

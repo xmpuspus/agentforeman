@@ -34,8 +34,8 @@ APP = (SIZE, round(VIEW["height"] * SIZE / VIEW["width"]))
 # Scene of tools/record_gifs.py -> the caption above it. Captions name what the page does.
 STORY = [
     ("hero", "See which sessions wait for approval.", "Approve with the full diff."),
-    ("approve-similar", "Approve every matching call", "with one click."),
-    ("rules", "Turn approvals into allow rules.", "Off until you switch them on."),
+    ("approve-similar", "Compare commands.", "Approve only your selection."),
+    ("rules", "Preview the scope of a rule.", "Watch matches before allowing calls."),
     ("steer", "Send a note to a running session.", "It arrives at the next tool call."),
     ("guard", "Warn when two sessions", "edit the same file."),
     ("teammates", "Show subagents and teammates", "in their own tmux panes."),

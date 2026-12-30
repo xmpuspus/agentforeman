@@ -4,6 +4,18 @@ All notable changes to AgentForeman are in this file. The format follows Keep a 
 
 ## Unreleased
 
+## 0.2.0 - 2026-12-30
+
+- Review each waiting request and approve a fixed set. New requests stay out of the batch.
+- Deny a call with instructions and check delivery in the local decision history.
+- Limit new Claude rules to a project or session. Watch matches and set an expiry.
+- Separate questions, completed turns and uncertain waits. Review recent changes, file conflicts and token counts.
+- Keep the command and controls accessible in narrow windows and during keyboard review.
+- Check setup with `agentforeman doctor`. Record local command results with `agentforeman check`.
+- Read Claude session status and optionally connect Codex hooks. Codex starts in observation mode.
+
+After upgrading, run `agentforeman install` again if you use Claude controls. Review older rules before you enable them.
+
 ## 0.1.0 - 2026-10-04
 
 The first public release.
