@@ -1,4 +1,19 @@
-# AgentForeman shows every live Claude and Codex agent on one local page
+# AgentForeman shows decisions, work and outcomes on one local page
+
+## Version 0.2 changes the following behavior
+
+These rules replace the corresponding 0.1 rules below. They apply to the installed package and the demo.
+
+1. Each agent exposes `approvals` in time order. The `approval` field keeps the oldest for compatibility. Count requests separately from sessions. Show the requester, workspace, provider, tool, available input, request ID and revision. Send unsupported or incomplete inputs to the native client for review.
+2. Review similar requests as a fixed list. Show each command or diff and let the user remove items. POST /api/approve with `requests` containing selected `{request_id, revision}` pairs and a behavior. Recheck identity, content and liveness. Reject implicit batches. New arrivals cannot join.
+3. Return an outcome per request. A batch does not train automatic rules. Single requests can include a denial message up to 500 characters.
+4. New rules show their scope and duration. Offer project or session limits and observation before enabling. Existing rules keep their documented scope. Keep rules off by default.
+5. A local decision write means submitted. Show a bounded local history of submissions, hook responses, outside answers, expiry and matching tool results. Never equate a successful hook response with completed work. Bind replies to the waiting turn and discard superseded replies. Stop and steering take effect at the next eligible tool call.
+6. A confirmed request or explicit question needs attention. Completed turns stay visible separately. Treat unresolved calls without a prompt as unconfirmed. Use provider status where available. Send one alert per fresh decision. Do not attach a different session's transcript based on timestamps alone.
+7. Track activity independently of the visible timeline. Distinguish pending and successful edits from failed calls. Group repeat calls by full target. Show coverage limits, usage categories and changes since the last visit. Distinguish reported results from tool outcomes and working tree changes.
+8. Show source health, freshness and installation checks separately. Keep disabled, unavailable, filtered and empty sources distinct. Show a sample label in the demo. Support a read-only setup diagnostic.
+9. The project filter includes Codex paths. Filter counts and shared files consistently. Display descendant threads at every depth. An optional Codex hook records lifecycle events and can route supported approvals through the inbox. History alone does not enable controls.
+10. Keep commands, decisions and both choices visible in split windows. Give keyboard users access to review. Keep focus in the panel during refresh and restore it on close. Show partial inputs and stale data before any action.
 
 AgentForeman is a local web app. It finds every live Claude Code session on this Mac, including VS Code panel sessions and their subagents. It shows what each one does now, what it did last, and which ones wait for the user. With its hooks installed, it also approves or denies a waiting tool call, sends a reply to a session, stops a subagent or a whole session, and sends a steering note to a working agent.
 
