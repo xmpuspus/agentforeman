@@ -11,6 +11,7 @@ contract. The server imports the rule functions from this file. The installer co
 file alone, so it imports only the standard library.
 """
 
+import hashlib
 import json
 import os
 import re
@@ -38,6 +39,8 @@ STOP_REASON = (
 SESSION_STOP_REASON = "The user stopped this session from AgentForeman."
 NOTE_PREFIX = "Note from the user, sent from AgentForeman while you work:\n\n"
 TEXT_CAP = 4000
+RECEIPT_ID = re.compile(r"[A-Za-z0-9_-]{1,80}")
+RULE_FIELDS = ("cwd", "session_id", "expires_ms", "observe")
 # The tool call's own row sits near the end of the transcript when the dialog opens.
 TAIL_BYTES = 512 * 1024
 EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
@@ -103,6 +106,39 @@ def read_json(path):
         return None
 
 
+def request_revision(request):
+    """Identifies the stored request, including its target and available input."""
+    value = json.dumps(request, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def record_receipt(folder, request, status, behavior=None):
+    """Stores a control outcome without saving the command or user message."""
+    rid = request.get("id")
+    if not isinstance(rid, str) or not RECEIPT_ID.fullmatch(rid):
+        return
+    try:
+        path = Path(folder) / "receipts" / f"{rid}.{status}.json"
+        if path.exists():
+            return
+        write_json(
+            path,
+            {
+                "at_ms": now_ms(),
+                "request_id": rid,
+                "session_id": request.get("session_id"),
+                "agent_id": request.get("agent_id"),
+                "provider": request.get("provider") or "claude",
+                "tool": request.get("tool_name"),
+                "tool_use_id": request.get("tool_use_id"),
+                "status": status,
+                "behavior": behavior,
+            },
+        )
+    except OSError:
+        pass
+
+
 def remove(*paths):
     for p in paths:
         try:
@@ -121,10 +157,14 @@ def trimmed(value):
     return value
 
 
-def on_exit_remove(path):
+def on_exit_remove(path, decision=None, request=None):
     """Claude Code ends the hook when the dialog is answered locally, so clean up on a signal."""
 
     def handler(signum, frame):
+        if request:
+            record_receipt(HOME, request, "closed")
+        if decision is not None:
+            remove(decision)
         remove(path)
         os._exit(0)
 
@@ -406,20 +446,51 @@ def rule_matches(rule, tool, inp):
     return matching_rule([rule], tool, inp) is not None
 
 
-def rule_allow(data):
-    """The rule in rules.json that allows this call, or None. Any doubt means None."""
+def rule_identity(item):
+    fields = ("rule", *RULE_FIELDS)
+    return request_revision({k: item.get(k) for k in fields})[:16]
+
+
+def rule_in_scope(item, data):
+    expires = item.get("expires_ms")
+    if "expires_ms" in item and (type(expires) is not int or expires <= now_ms()):
+        return False
+    if "session_id" in item and item["session_id"] != data.get("session_id"):
+        return False
+    if "cwd" in item:
+        cwd = data.get("cwd")
+        if not cwd or os.path.realpath(cwd) != item["cwd"]:
+            return False
+        if data.get("tool_name") == "Bash":
+            command = (data.get("tool_input") or {}).get("command", "")
+            if any(is_cd(words) for words in (bash_parts(command) or [])):
+                return False
+    return True
+
+
+def rule_entry(data, *, observe=False):
+    """The active rule that covers this call in the requested mode."""
     try:
         cfg = read_json(HOME / "rules.json")
-        if not isinstance(cfg, dict) or cfg.get("enabled") is not True:
+        if not isinstance(cfg, dict) or (
+            not observe and cfg.get("enabled") is not True
+        ):
             return None
-        items = cfg.get("items") or []
-        rules = [i.get("rule") for i in items if isinstance(i, dict)]
-        return matching_rule(rules, data.get("tool_name"), data.get("tool_input"))
+        entries = {
+            i["rule"]: i
+            for i in (cfg.get("items") or [])
+            if isinstance(i, dict)
+            and rule_valid(i.get("rule"))
+            and i.get("observe", False) is observe
+            and rule_in_scope(i, data)
+        }
+        rule = matching_rule(entries, data.get("tool_name"), data.get("tool_input"))
+        return entries.get(rule)
     except Exception:  # a broken rules file allows nothing
         return None
 
 
-def log_auto(data, rule):
+def log_auto(data, item, mode="allow"):
     """Appends the allowed call to auto.jsonl. Returns False when it cannot, so the call
     goes to the page instead of an allow that nobody can see."""
     inp = data.get("tool_input") if isinstance(data.get("tool_input"), dict) else {}
@@ -431,8 +502,11 @@ def log_auto(data, rule):
         "summary": str(inp.get("command") or file_path(inp) or inp.get("url") or "")[
             :200
         ],
-        "rule": rule,
+        "rule": item["rule"],
+        "mode": mode,
     }
+    if any(key in item for key in RULE_FIELDS):
+        entry["rule_id"] = rule_identity(item)
     try:
         HOME.mkdir(parents=True, exist_ok=True, mode=0o700)
         fd = os.open(HOME / "auto.jsonl", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
@@ -452,14 +526,18 @@ def print_decision(decision):
                     "decision": decision,
                 }
             }
-        )
+        ),
+        flush=True,
     )
 
 
 def permission(data):
     if not attended():
         return
-    rule = rule_allow(data)
+    watched = rule_entry(data, observe=True)
+    if watched:
+        log_auto(data, watched, "observe")
+    rule = rule_entry(data)
     if rule and log_auto(data, rule):
         return print_decision({"behavior": "allow"})
     time.sleep(PERMISSION_GRACE_S)
@@ -473,20 +551,25 @@ def permission(data):
     rid = uuid.uuid4().hex[:12]
     req = HOME / "requests" / f"{rid}.json"
     decision = HOME / "decisions" / f"{rid}.json"
-    on_exit_remove(req)
-    write_json(
-        req,
-        {
-            "id": rid,
-            "pid": os.getpid(),
-            "session_id": data.get("session_id") or "",
-            "agent_id": data.get("agent_id") or None,
-            "cwd": data.get("cwd") or "",
-            "tool_name": data.get("tool_name") or "",
-            "tool_input": trimmed(data.get("tool_input") or {}),
-            "created_ms": now_ms(),
-        },
-    )
+    original = data.get("tool_input") or {}
+    bounded = trimmed(original)
+    created = now_ms()
+    request = {
+        "id": rid,
+        "pid": os.getpid(),
+        "session_id": data.get("session_id") or "",
+        "agent_id": data.get("agent_id") or None,
+        "cwd": data.get("cwd") or "",
+        "tool_name": data.get("tool_name") or "",
+        "tool_input": bounded,
+        "input_truncated": bounded != original,
+        "tool_use_id": call,
+        "created_ms": created,
+        "expires_ms": created + PERMISSION_WAIT_S * 1000,
+    }
+    revision = request_revision(request)
+    on_exit_remove(req, decision, request)
+    write_json(req, request)
     end = time.time() + PERMISSION_WAIT_S
     tick = 0
     try:
@@ -494,22 +577,30 @@ def permission(data):
             tick += 1
             if tick % 3 == 0:
                 if os.getppid() != parent:
+                    record_receipt(HOME, request, "closed")
                     return
                 if call:
                     done, offset = answered(transcript, offset, call)
                     if done:
                         log("permission end: answered outside AgentForeman")
+                        record_receipt(HOME, request, "outside")
                         return
             d = read_json(decision) if decision.exists() else None
-            if d and d.get("behavior") in ("allow", "deny"):
+            if (
+                isinstance(d, dict)
+                and d.get("behavior") in ("allow", "deny")
+                and d.get("revision", revision) == revision
+            ):
                 out = {"behavior": d["behavior"]}
                 if d["behavior"] == "deny":
                     out["message"] = str(
                         d.get("message") or "Denied from AgentForeman."
                     )[:500]
                 print_decision(out)
+                record_receipt(HOME, request, "ack", out["behavior"])
                 return
             time.sleep(0.3)
+        record_receipt(HOME, request, "expired")
     finally:
         remove(req, decision)
 
@@ -529,8 +620,18 @@ def new_turn_started(path, offset, since_ms):
     for line in data.splitlines():
         try:
             row = json.loads(line)
-            if row.get("type") not in ("user", "assistant"):
+            kind = row.get("type")
+            if kind not in ("user", "assistant"):
                 continue
+            if kind == "user" and not row.get("isMeta"):
+                content = (row.get("message") or {}).get("content")
+                if isinstance(content, str) and content.strip():
+                    return True
+                if isinstance(content, list) and any(
+                    isinstance(item, dict) and item.get("type") == "text"
+                    for item in content
+                ):
+                    return True
             ts = (
                 datetime.fromisoformat(
                     str(row.get("timestamp")).replace("Z", "+00:00")
@@ -548,10 +649,11 @@ def reply(data):
     if data.get("agent_id") or not attended():
         return
     sid = str(data.get("session_id") or "")
-    if not sid or "/" in sid:
+    if not RECEIPT_ID.fullmatch(sid):
         return
     waiting = HOME / "waiting" / f"{sid}.json"
-    incoming = HOME / "replies" / f"{sid}.json"
+    wait_id = uuid.uuid4().hex
+    incoming = HOME / "replies" / f"{sid}.{wait_id}.json"
     transcript = data.get("transcript_path") or ""
     try:
         offset = os.stat(transcript).st_size
@@ -560,17 +662,25 @@ def reply(data):
     me = os.getpid()
     parent = os.getppid()
     since = now_ms()
-    write_json(waiting, {"pid": me, "session_id": sid, "since_ms": since})
+    write_json(
+        waiting, {"id": wait_id, "pid": me, "session_id": sid, "since_ms": since}
+    )
     log("reply wait", sid, "parent", parent)
 
     def mine():
         w = read_json(waiting)
-        return bool(w) and w.get("pid") == me
+        return isinstance(w, dict) and w.get("id") == wait_id
+
+    def finish(status):
+        msg = claim(incoming)
+        if isinstance(msg, dict):
+            record_receipt(HOME, {**msg, "tool_name": "Reply"}, status)
+        if mine():
+            remove(waiting)
 
     def handler(signum, frame):
         log("reply end: signal", signum)
-        if mine():
-            remove(waiting)
+        finish("closed")
         os._exit(0)
 
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
@@ -580,26 +690,38 @@ def reply(data):
         while time.time() < end:
             if not mine():
                 log("reply end: a newer hook took over")
+                finish("superseded")
                 return
-            if incoming.exists():
-                msg = read_json(incoming) or {}
-                text = str(msg.get("text") or "").strip()[:TEXT_CAP]
-                remove(incoming)
-                if text:
-                    remove(waiting)
-                    sys.stderr.write(REPLY_PREFIX + text)
-                    sys.stderr.flush()
-                    os._exit(2)
             if os.getppid() != parent:
                 log("reply end: parent changed to", os.getppid())
+                finish("closed")
                 return
             if offset is not None and new_turn_started(transcript, offset, since):
                 log("reply end: the transcript gained a user or assistant entry")
+                finish("outside")
                 return
+            if incoming.exists():
+                msg = claim(incoming)
+                if isinstance(msg, dict) and msg.get("reply_id") == wait_id:
+                    receipt = {**msg, "tool_name": "Reply"}
+                    text = str(msg.get("text") or "").strip()[:TEXT_CAP]
+                    if not mine():
+                        record_receipt(HOME, receipt, "superseded")
+                        return
+                    if offset is not None and new_turn_started(
+                        transcript, offset, since
+                    ):
+                        record_receipt(HOME, receipt, "outside")
+                        return
+                    if text:
+                        remove(waiting)
+                        sys.stderr.write(REPLY_PREFIX + text)
+                        sys.stderr.flush()
+                        record_receipt(HOME, receipt, "ack")
+                        os._exit(2)
             time.sleep(1)
     finally:
-        if mine():
-            remove(waiting)
+        finish("expired")
 
 
 def claim(path):
@@ -632,11 +754,20 @@ def pre(data):
     if sid and session_stop.exists():
         if aid:
             return deny_stopped()
-        if claim(session_stop) is not None:
-            print(json.dumps({"continue": False, "stopReason": SESSION_STOP_REASON}))
+        stop = claim(session_stop)
+        if isinstance(stop, dict):
+            print(
+                json.dumps({"continue": False, "stopReason": SESSION_STOP_REASON}),
+                flush=True,
+            )
+            record_receipt(HOME, {**stop, "tool_name": "Stop"}, "ack")
         return
-    if aid and (HOME / "stop" / f"{aid}.json").exists():
-        return deny_stopped()
+    if aid:
+        stop = read_json(HOME / "stop" / f"{aid}.json")
+        if isinstance(stop, dict):
+            deny_stopped()
+            record_receipt(HOME, {**stop, "tool_name": "Stop"}, "ack")
+            return
     note(sid, aid)
 
 
@@ -658,6 +789,7 @@ def note(sid, aid):
     text = str(found.get("text") or "").strip()[:TEXT_CAP]
     if text:
         pre_tool({"additionalContext": NOTE_PREFIX + text})
+        record_receipt(HOME, {**found, "tool_name": "Steer"}, "ack")
     write_json(
         HOME / "notes" / "delivered" / f"{key}.json",
         {"id": found.get("id"), "delivered_ms": now_ms()},

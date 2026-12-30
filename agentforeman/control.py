@@ -22,19 +22,64 @@ from agentforeman.rulelib import HOOK_SOURCE, hook
 STOP_MAX_S = 6 * 3600
 NOTE_MAX_S = 6 * 3600
 RECEIPT_MAX_S = 3600
+HISTORY_MAX_S = 7 * 24 * 3600
+HISTORY_KEEP = 200
 SENT_KEEP = 200
 SAFE_ID = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
+REVISION = re.compile(r"[0-9a-f]{64}")
 TEXT_CAP = 4000
+MESSAGE_CAP = 500
+BATCH_CAP = 100
 GUARD_MODES = ("off", "warn", "block")
 SUGGEST_MIN = 3
 RECENT_AUTO = 20
 EDITS_REWRITE_S = 60
-AUTO_FIELDS = ("at_ms", "session_id", "agent_id", "tool_name", "summary", "rule")
+AUTO_FIELDS = (
+    "at_ms",
+    "session_id",
+    "agent_id",
+    "tool_name",
+    "summary",
+    "rule",
+    "mode",
+    "rule_id",
+)
+RULE_FIELDS = ("cwd", "session_id", "expires_ms", "observe")
+request_revision = hook.request_revision
 
 
 def safe_id(value):
     value = str(value or "")
-    return value if SAFE_ID.match(value) else None
+    return value if SAFE_ID.fullmatch(value) else None
+
+
+def reviewable(request):
+    """Limits decisions to tool inputs that the page can show in full."""
+    tool = request.get("tool_name")
+    provider = request.get("provider") or "claude"
+    data = request.get("tool_input")
+    if not isinstance(data, dict) or request.get("input_truncated"):
+        return False
+    if hook.trimmed(data) != data:
+        return False
+    if provider == "codex":
+        return tool in ("Bash", "apply_patch") and bool(data.get("command"))
+    if provider != "claude":
+        return False
+    if tool == "Bash":
+        return isinstance(data.get("command"), str) and bool(data["command"].strip())
+    if tool in ("Edit", "Write", "MultiEdit"):
+        return bool(hook.file_path(data))
+    return False
+
+
+def request_expired(request, at_ms):
+    expires = request.get("expires_ms")
+    return expires is not None and (type(expires) is not int or expires <= at_ms)
+
+
+def rule_identity(item):
+    return hook.rule_identity(item)
 
 
 def read_json(path):
@@ -87,6 +132,7 @@ class Control:
             deque(maxlen=RECENT_AUTO),
         )  # (offset, hits per rule, newest)
         self._edits = (None, 0.0)  # (files last written, time.time() of that write)
+        self._history = (None, [])
 
     def _files(self, sub):
         try:
@@ -123,9 +169,11 @@ class Control:
         out = []
         for path in self._files(sub):
             data = read_json(path)
-            if data is None:
+            if not isinstance(data, dict):
                 continue
             if not pid_alive(data.get("pid")):
+                if sub == "requests":
+                    hook.record_receipt(self.dir, data, "closed")
                 path.unlink(missing_ok=True)
                 continue
             out.append(data)
@@ -133,7 +181,10 @@ class Control:
 
     def requests(self):
         by_session = {}
+        at = now_ms()
         for r in sorted(self._live("requests"), key=lambda r: r.get("created_ms") or 0):
+            if request_expired(r, at):
+                continue
             if (
                 safe_id(r.get("id"))
                 and (self.dir / "decisions" / f"{r['id']}.json").exists()
@@ -142,15 +193,52 @@ class Control:
             by_session.setdefault(r.get("session_id"), []).append(r)
         return by_session
 
+    def history(self):
+        folder = self.dir / "receipts"
+        try:
+            stamp = folder.stat().st_mtime_ns
+        except OSError:
+            return []
+        if self._history[0] != stamp:
+            files = []
+            for path in self._files("receipts"):
+                try:
+                    files.append((path.stat().st_mtime_ns, path))
+                except OSError:
+                    continue
+            rows = []
+            for i, (_, path) in enumerate(sorted(files, reverse=True)):
+                if i >= HISTORY_KEEP:
+                    path.unlink(missing_ok=True)
+                    continue
+                row = read_json(path)
+                if isinstance(row, dict) and type(row.get("at_ms")) is int:
+                    rows.append(row)
+            self._history = stamp, sorted(rows, key=lambda r: -r["at_ms"])
+        cutoff = now_ms() - HISTORY_MAX_S * 1000
+        return [row.copy() for row in self._history[1] if row["at_ms"] >= cutoff]
+
     def waiting(self):
         return {w.get("session_id"): w for w in self._live("waiting")}
 
-    def pending_replies(self):
+    def pending_replies(self, waiting=None):
+        waiting = self.waiting() if waiting is None else waiting
         out = {}
         for path in self._files("replies"):
             data = read_json(path)
-            if data:
-                out[path.stem] = {"id": data.get("id"), "sent_ms": data.get("sent_ms")}
+            if not isinstance(data, dict):
+                continue
+            sid = data.get("session_id") or path.stem
+            wait = waiting.get(sid)
+            if not wait or wait.get("id") != data.get("reply_id"):
+                hook.record_receipt(
+                    self.dir,
+                    {**data, "session_id": sid, "tool_name": "Reply"},
+                    "closed" if not wait else "superseded",
+                )
+                path.unlink(missing_ok=True)
+                continue
+            out[sid] = {"id": data.get("id"), "sent_ms": data.get("sent_ms")}
         return out
 
     def stops(self):
@@ -209,7 +297,11 @@ class Control:
         return {
             "enabled": data.get("enabled") is True,
             "items": [
-                {"rule": i["rule"], "added_ms": i.get("added_ms")}
+                {
+                    "rule": i["rule"],
+                    "added_ms": i.get("added_ms"),
+                    **{k: i[k] for k in RULE_FIELDS if k in i},
+                }
                 for i in items
                 if isinstance(i, dict) and isinstance(i.get("rule"), str)
             ],
@@ -255,7 +347,10 @@ class Control:
                 except ValueError:
                     continue
                 if isinstance(row, dict) and isinstance(row.get("rule"), str):
-                    hits[row["rule"]] = hits.get(row["rule"], 0) + 1
+                    key = row["rule"]
+                    if row.get("rule_id") and row.get("mode") in ("allow", "observe"):
+                        key = f"{row['rule_id']}:{row['mode']}"
+                    hits[key] = hits.get(key, 0) + 1
                     recent.append({k: row.get(k) for k in AUTO_FIELDS})
             offset += end
         self._auto = (offset, hits, recent)
@@ -272,7 +367,20 @@ class Control:
         ]
         return {
             "enabled": r["enabled"],
-            "items": [{**i, "hits": hits.get(i["rule"], 0)} for i in r["items"]],
+            "items": [
+                {
+                    **i,
+                    "rule_id": rule_identity(i),
+                    "hits": hits.get(
+                        rule_identity(i) + ":allow"
+                        if any(k in i for k in RULE_FIELDS)
+                        else i["rule"],
+                        0,
+                    ),
+                    "observed_hits": hits.get(rule_identity(i) + ":observe", 0),
+                }
+                for i in r["items"]
+            ],
             "suggestions": sorted(
                 suggestions, key=lambda s: (-s["approvals"], s["rule"])
             ),
@@ -302,41 +410,92 @@ class Control:
         return err
 
     def decide_all(self, request_id, behavior, message="", similar=False):
-        """Answers one request, and with `similar` every other live request with the same
-        rule key. Returns (error or None, number answered)."""
-        rid = safe_id(request_id)
-        if not rid or behavior not in ("allow", "deny"):
-            return "bad request", 0
-        req = read_json(self.dir / "requests" / f"{rid}.json")
-        if not req or not pid_alive(req.get("pid")):
-            return "gone", 0
-        key = hook.rule_key(req.get("tool_name"), req.get("tool_input"))
-        targets = [req]
+        """Keeps the in-process single decision API for earlier callers."""
         if similar:
-            targets += [
-                r
-                for r in self.open_requests()
-                if r.get("id") != rid
-                and hook.rule_key(r.get("tool_name"), r.get("tool_input")) == key
-            ]
-        at = now_ms()
-        answered = 0
-        for r in targets:
-            # The first answer wins. A second click never turns a deny into an allow.
-            if write_json_once(
-                self.dir / "decisions" / f"{r['id']}.json",
+            return "bad request", 0
+        err, results = self.decide_request(request_id, behavior, message)
+        if err:
+            return err, 0
+        status = results[0]["status"]
+        return (None, 1) if status == "submitted" else (status.replace("_", " "), 0)
+
+    def decide_request(self, request_id, behavior, message=None, revision=None):
+        return self._decide(
+            [{"request_id": request_id, "revision": revision}], behavior, message, False
+        )
+
+    def decide_selection(self, requests, behavior, message=None):
+        return self._decide(requests, behavior, message, True)
+
+    def _decide(self, requests, behavior, message, batch):
+        if (
+            not isinstance(requests, list)
+            or not 1 <= len(requests) <= BATCH_CAP
+            or behavior not in ("allow", "deny")
+            or (message is not None and not isinstance(message, str))
+        ):
+            return "bad request", []
+        targets = {}
+        for choice in requests:
+            if not isinstance(choice, dict):
+                return "bad request", []
+            rid, revision = choice.get("request_id"), choice.get("revision")
+            if not isinstance(rid, str) or not safe_id(rid) or rid in targets:
+                return "bad request", []
+            if (batch or revision is not None) and (
+                not isinstance(revision, str) or not REVISION.fullmatch(revision)
+            ):
+                return "bad request", []
+            targets[rid] = revision
+        results = []
+        for rid, revision in targets.items():
+            status = self._decide_one(rid, behavior, message, revision, batch)
+            results.append({"request_id": rid, "status": status})
+        return None, results
+
+    def _decide_one(self, rid, behavior, message, revision, batch):
+        path = self.dir / "requests" / f"{rid}.json"
+        req = read_json(path)
+        if (
+            not isinstance(req, dict)
+            or req.get("id") != rid
+            or not pid_alive(req.get("pid"))
+            or request_expired(req, now_ms())
+        ):
+            return "expired"
+        actual = request_revision(req)
+        if revision is not None and actual != revision:
+            return "changed"
+        if not reviewable(req):
+            return "native_review"
+        decision = self.dir / "decisions" / f"{rid}.json"
+        try:
+            if not path.is_file():
+                return "expired"
+            if not write_json_once(
+                decision,
                 {
                     "behavior": behavior,
-                    "message": str(message or "")[:500],
-                    "at_ms": at,
+                    "message": (message or "")[:MESSAGE_CAP],
+                    "revision": actual,
+                    "at_ms": now_ms(),
                 },
             ):
-                answered += 1
-            elif r is req:
-                return "already answered", 0
-        if behavior == "allow" and answered:
-            self._count_allows(answered, key)
-        return None, answered
+                return "already_answered"
+        except OSError:
+            return "unavailable"
+        hook.record_receipt(self.dir, req, "submitted", behavior)
+        if (
+            behavior == "allow"
+            and not batch
+            and (req.get("provider") or "claude") == "claude"
+        ):
+            key = hook.rule_key(req.get("tool_name"), req.get("tool_input"))
+            try:
+                self._count_allows(1, key)
+            except OSError:
+                pass
+        return "submitted"
 
     def open_requests(self):
         """Live requests that wait for an answer, in any session."""
@@ -350,14 +509,57 @@ class Control:
             counts[key] = counts.get(key, 0) + n
             write_json(self.dir / "approvals.json", counts)
 
-    def change_rules(self, action, rule=None, enabled=None):
+    def change_rules(
+        self,
+        action,
+        rule=None,
+        enabled=None,
+        *,
+        cwd=None,
+        session_id=None,
+        expires_ms=None,
+        observe=None,
+        rule_id=None,
+    ):
         """Adds, removes, or switches rules. Adding never turns rules on."""
         with self.lock:
             cur = self.rules()
             items = cur["items"]
             if action == "add" and hook.rule_valid(rule):
-                if rule not in {i["rule"] for i in items}:
-                    items.append({"rule": rule, "added_ms": now_ms()})
+                if (
+                    (
+                        cwd is not None
+                        and (
+                            not isinstance(cwd, str)
+                            or not os.path.isabs(cwd)
+                            or "\0" in cwd
+                            or os.path.normpath(cwd) == "/"
+                        )
+                    )
+                    or (
+                        session_id is not None
+                        and (not isinstance(session_id, str) or not safe_id(session_id))
+                    )
+                    or (
+                        expires_ms is not None
+                        and (type(expires_ms) is not int or expires_ms <= now_ms())
+                    )
+                    or (observe is not None and type(observe) is not bool)
+                ):
+                    return "bad request"
+                item = {"rule": rule, "added_ms": now_ms()}
+                if cwd is not None:
+                    item["cwd"] = os.path.realpath(cwd)
+                if session_id is not None:
+                    item["session_id"] = session_id
+                if expires_ms is not None:
+                    item["expires_ms"] = expires_ms
+                if observe is not None:
+                    item["observe"] = observe
+                if rule_identity(item) not in {rule_identity(i) for i in items}:
+                    items.append(item)
+            elif action == "remove" and isinstance(rule_id, str):
+                items = [i for i in items if rule_identity(i) != rule_id]
             elif action == "remove" and isinstance(rule, str):
                 items = [i for i in items if i["rule"] != rule]
             elif action == "enable" and isinstance(enabled, bool):
@@ -377,33 +579,46 @@ class Control:
             self._sync_marker(self.dir / "edits.any", False)
         return None
 
-    def reply(self, session_id, text):
+    def reply(self, session_id, text, reply_id=None):
         sid = safe_id(session_id)
         text = str(text or "").strip()
         if not sid or not text:
             return "bad request"
         w = read_json(self.dir / "waiting" / f"{sid}.json")
-        if not w or not pid_alive(w.get("pid")):
+        if not isinstance(w, dict) or not pid_alive(w.get("pid")):
+            return "not waiting"
+        wait_id = w.get("id")
+        if wait_id is not None and (not safe_id(wait_id) or wait_id != reply_id):
+            return "not waiting"
+        if wait_id is None and reply_id is not None:
             return "not waiting"
         rid = os.urandom(6).hex()
-        write_json(
-            self.dir / "replies" / f"{sid}.json",
-            {"id": rid, "text": text[:TEXT_CAP], "sent_ms": int(time.time() * 1000)},
-        )
+        name = f"{sid}.{wait_id}" if wait_id else sid
+        data = {
+            "id": rid,
+            "session_id": sid,
+            "reply_id": wait_id,
+            "text": text[:TEXT_CAP],
+            "sent_ms": now_ms(),
+        }
+        if not write_json_once(self.dir / "replies" / f"{name}.json", data):
+            return "already answered"
+        hook.record_receipt(self.dir, {**data, "tool_name": "Reply"}, "submitted")
         return None
 
     def stop(self, session_id, agent_id):
         aid = safe_id(agent_id)
         if not aid:
             return "bad request"
-        write_json(
-            self.dir / "stop" / f"{aid}.json",
-            {
-                "session_id": str(session_id),
-                "agent_id": aid,
-                "at_ms": int(time.time() * 1000),
-            },
-        )
+        path = self.dir / "stop" / f"{aid}.json"
+        data = {
+            "id": os.urandom(6).hex(),
+            "session_id": str(session_id),
+            "agent_id": aid,
+            "at_ms": now_ms(),
+        }
+        if write_json_once(path, data):
+            hook.record_receipt(self.dir, {**data, "tool_name": "Stop"}, "submitted")
         self._sync_any("stop", True)
         return None
 
@@ -411,10 +626,9 @@ class Control:
         sid = safe_id(session_id)
         if not sid:
             return "bad request"
-        write_json(
-            self.dir / "stop" / f"session-{sid}.json",
-            {"session_id": sid, "at_ms": int(time.time() * 1000)},
-        )
+        data = {"id": os.urandom(6).hex(), "session_id": sid, "at_ms": now_ms()}
+        if write_json_once(self.dir / "stop" / f"session-{sid}.json", data):
+            hook.record_receipt(self.dir, {**data, "tool_name": "Stop"}, "submitted")
         self._sync_any("stop", True)
         return None
 
@@ -422,7 +636,11 @@ class Control:
         """Deletes stop/<name>.json: an agent ID, or session-<session id>."""
         name = safe_id(name)
         if name:
-            (self.dir / "stop" / f"{name}.json").unlink(missing_ok=True)
+            path = self.dir / "stop" / f"{name}.json"
+            data = read_json(path)
+            if isinstance(data, dict):
+                hook.record_receipt(self.dir, {**data, "tool_name": "Stop"}, "closed")
+            path.unlink(missing_ok=True)
 
     def note(self, session_id, agent_id, text):
         """Writes a note for the main thread of a session, or for one subagent of it."""
@@ -432,10 +650,22 @@ class Control:
             return "bad request"
         nid = os.urandom(6).hex()
         at = int(time.time() * 1000)
-        write_json(
-            self.dir / "notes" / f"{aid or sid}.json",
-            {"id": nid, "session_id": sid, "agent_id": aid, "text": text, "at_ms": at},
-        )
+        path = self.dir / "notes" / f"{aid or sid}.json"
+        data = {
+            "id": nid,
+            "session_id": sid,
+            "agent_id": aid,
+            "text": text,
+            "at_ms": at,
+        }
+        with self.lock:
+            previous = read_json(path)
+            write_json(path, data)
+        if isinstance(previous, dict):
+            hook.record_receipt(
+                self.dir, {**previous, "tool_name": "Steer"}, "superseded"
+            )
+        hook.record_receipt(self.dir, {**data, "tool_name": "Steer"}, "submitted")
         self.sent[nid] = (text, at)
         if len(self.sent) > SENT_KEEP:
             del self.sent[next(iter(self.sent))]
@@ -445,4 +675,8 @@ class Control:
     def clear_note(self, key):
         key = safe_id(key)
         if key:
-            (self.dir / "notes" / f"{key}.json").unlink(missing_ok=True)
+            path = self.dir / "notes" / f"{key}.json"
+            data = read_json(path)
+            if isinstance(data, dict):
+                hook.record_receipt(self.dir, {**data, "tool_name": "Steer"}, "closed")
+            path.unlink(missing_ok=True)

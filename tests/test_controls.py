@@ -180,17 +180,18 @@ def test_reply_hook_delivers_the_reply_and_exits_2(tmp_path):
     payload, _ = reply_payload(tmp_path)
     p = start_hook("reply", payload, tmp_path)
     waiting = one_file(tmp_path / "waiting")
-    assert json.loads(waiting.read_text())["pid"] == p.pid
-    (tmp_path / "replies").mkdir()
-    (tmp_path / "replies" / "sid-beta.json").write_text(
-        json.dumps({"id": "r1", "text": "Yes, open the PR."})
-    )
+    wait = json.loads(waiting.read_text())
+    assert wait["pid"] == p.pid
+    from agentforeman.control import Control
+
+    ctl = Control(tmp_path)
+    assert ctl.reply("sid-beta", "Yes, open the PR.", wait["id"]) is None
+    incoming = tmp_path / "replies" / f"sid-beta.{wait['id']}.json"
     _, err = finish(p)
     assert p.returncode == 2, "exit 2 wakes the model"
     assert err == "Reply from the user, sent from AgentForeman:\n\nYes, open the PR."
-    assert (
-        not waiting.exists() and not (tmp_path / "replies" / "sid-beta.json").exists()
-    )
+    assert not waiting.exists() and not incoming.exists()
+    assert {r["status"] for r in ctl.history()} == {"submitted", "ack"}
 
 
 def stamped(seconds_from_now):
@@ -579,12 +580,9 @@ def test_stop_flow(server, ctl):  # noqa: F811
     assert subs["rules"]["stop_requested"] and not subs["logs"]["stop_requested"]
 
 
-def test_controls_show_as_installed_only_with_the_current_hook(server, ctl):  # noqa: F811
+def test_controls_show_as_installed_only_with_the_current_hook(server, ctl, tmp_path):  # noqa: F811
     assert state(server)["controls_installed"] is None
-    import hashlib
-
-    sha = hashlib.sha256(HOOK.read_bytes()).hexdigest()
-    drop(ctl, "installed.json", {"installed_ms": 1, "hook_sha256": sha})
+    assert run_install(tmp_path / "settings.json", ctl).returncode == 0
     got = wait_for(lambda: state(server)["controls_installed"])
     assert got["current"] is True
     assert by_name(state(server), "alpha-1")["controls"] is True, (

@@ -28,7 +28,16 @@ from test_acceptance import (  # noqa: F401
     write_jsonl,
 )
 from test_controls import finish, run_install, start_hook  # noqa: F401
-from test_foreman_core import append, call, drop, now_ms, procs, user_prompt  # noqa: F401
+from test_foreman_core import (  # noqa: F401
+    append,
+    call,
+    drop,
+    now_ms,
+    procs,
+    user_prompt,
+)
+
+from agentforeman.control import request_revision
 
 HOOK = ROOT / "agentforeman" / "agentforeman_hook.py"
 
@@ -225,7 +234,9 @@ def test_each_approval_has_a_rule_key(server, home, procs, tool, inp, key):  # n
     assert wait_for(lambda: approval(server, "beta-1", "k1"))["rule_key"] == key
 
 
-def test_approve_similar_answers_every_request_with_the_same_key(server, home, procs):  # noqa: F811
+def test_reviewed_batch_does_not_include_a_new_request_with_the_same_key(
+    server, home, procs
+):  # noqa: F811
     ctl = home["control"]
     request(
         ctl,
@@ -245,25 +256,37 @@ def test_approve_similar_answers_every_request_with_the_same_key(server, home, p
         {"command": "cd /work/gamma && npm test"},
         now_ms() - 2000,
     )
+    ap = wait_for(
+        lambda: (a := approval(server, "beta-1", "s1")) and a["similar"] == 1 and a
+    )
+    assert ap["rule_key"] == "Bash(npm test)"
+    selection = [
+        {
+            "request_id": rid,
+            "revision": request_revision(
+                json.loads((ctl / "requests" / f"{rid}.json").read_text())
+            ),
+        }
+        for rid in ("s1", "s2")
+    ]
     request(
         ctl,
         "s3",
         procs(),
         "sid-gamma",
         "Bash",
-        {"command": "rm -rf build"},
+        {"command": "npm test -- --shard=3"},
         now_ms() - 1000,
     )
-    ap = wait_for(
-        lambda: (a := approval(server, "beta-1", "s1")) and a["similar"] == 1 and a
-    )
-    assert ap["rule_key"] == "Bash(npm test)"
     code, body = post(
         server,
         "/api/approve",
-        {"request_id": "s1", "behavior": "allow", "similar": True},
+        {"requests": selection, "behavior": "allow"},
     )
     assert code == 200 and body["count"] == 2
+    assert body["results"] == [
+        {"request_id": rid, "status": "submitted"} for rid in ("s1", "s2")
+    ]
     for rid in ("s1", "s2"):
         assert (
             json.loads((ctl / "decisions" / f"{rid}.json").read_text())["behavior"]
@@ -298,7 +321,8 @@ def test_edits_of_different_files_are_not_similar(server, home, procs):  # noqa:
         "/api/approve",
         {"request_id": "e1", "behavior": "allow", "similar": True},
     )
-    assert code == 200 and body["count"] == 1
+    assert code == 400 and "Review" in body["error"]
+    assert not (ctl / "decisions" / "e1.json").exists()
     assert not (ctl / "decisions" / "e2.json").exists()
 
 

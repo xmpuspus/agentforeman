@@ -414,30 +414,54 @@ class Handler(BaseHTTPRequestHandler):
         self._json(HTTPStatus.OK, {"ok": True, "commands": commands})
 
     def _approve(self, body):
-        err, count = self.control.decide_all(
-            body.get("request_id"),
-            body.get("behavior"),
-            body.get("message"),
-            similar=body.get("similar") is True,
-        )
-        if err == "bad request":
+        batch = "requests" in body
+        if body.get("similar") is True or (batch and "request_id" in body):
             return self._json(
                 HTTPStatus.BAD_REQUEST,
-                {"error": "send request_id and behavior allow or deny"},
+                {"error": "Review the requests and send their IDs and revisions."},
+            )
+        behavior, message = body.get("behavior"), body.get("message")
+        if batch:
+            err, results = self.control.decide_selection(
+                body["requests"], behavior, message
+            )
+        else:
+            err, results = self.control.decide_request(
+                body.get("request_id"), behavior, message, body.get("revision")
             )
         if err:
             return self._json(
-                HTTPStatus.NOT_FOUND,
-                {
-                    "error": "That request is gone. It was answered in the session, or the session moved on."
-                },
+                HTTPStatus.BAD_REQUEST,
+                {"error": "Send a valid request and choose allow or deny."},
             )
+        count = sum(row["status"] == "submitted" for row in results)
+        if not batch and not count:
+            status = results[0]["status"]
+            code = {
+                "expired": HTTPStatus.NOT_FOUND,
+                "unavailable": HTTPStatus.SERVICE_UNAVAILABLE,
+            }.get(status, HTTPStatus.CONFLICT)
+            error = {
+                "expired": "That request is no longer waiting.",
+                "changed": "That request changed. Open it again to review.",
+                "already_answered": "An answer has already been submitted.",
+                "native_review": "Review this request in the original session.",
+                "unavailable": "AgentForeman could not write the answer.",
+            }[status]
+            return self._json(code, {"error": error, "count": 0, "results": results})
         self.hub.poke()
-        self._json(HTTPStatus.OK, {"ok": True, "count": count})
+        self._json(HTTPStatus.OK, {"ok": True, "count": count, "results": results})
 
     def _rules(self, body):
         err = self.control.change_rules(
-            body.get("action"), body.get("rule"), body.get("enabled")
+            body.get("action"),
+            body.get("rule"),
+            body.get("enabled"),
+            cwd=body.get("cwd"),
+            session_id=body.get("session_id"),
+            expires_ms=body.get("expires_ms"),
+            observe=body.get("observe"),
+            rule_id=body.get("rule_id"),
         )
         if err:
             return self._json(
@@ -463,7 +487,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(
                 HTTPStatus.NOT_FOUND, {"error": "no live session with that id"}
             )
-        err = self.control.reply(session_id, body.get("text"))
+        err = self.control.reply(session_id, body.get("text"), body.get("reply_id"))
         if err == "bad request":
             return self._json(HTTPStatus.BAD_REQUEST, {"error": "write a reply first"})
         if err:
