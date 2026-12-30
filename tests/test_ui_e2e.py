@@ -90,24 +90,25 @@ def test_overview_counts_and_attention_order(page):
         "els => els.map(e => [e.querySelector('.k').textContent, e.querySelector('.v').textContent])",
     )
     values = dict(tiles)
-    assert values["Needs attention"] == "2" and values["Running"] == "2"
+    assert values["Needs attention"] == "1" and values["Running"] == "2"
     assert values["Idle"] == "1" and values["Live sessions"] == "5"
     attention = page.eval_on_selector_all(
         ".panel.attn tbody tr .cell-main", "els => els.map(e => e.textContent)"
     )
-    assert attention == ["beta-1", "gamma-1"], "oldest wait first"
+    assert attention == ["beta-1"], "an unconfirmed wait stays outside the queue"
     badges = page.eval_on_selector_all(
         ".panel.attn tbody .badge", "els => els.map(e => e.textContent)"
     )
-    assert badges == ["Needs input", "Awaiting approval"]
-    assert page.title().startswith("(2) ")
+    assert badges == ["Needs input"]
+    assert "Check status" in page.text_content(".sessions tr[data-sid=sid-gamma]")
+    assert page.title().startswith("(1) ")
 
 
 def test_kpi_tile_opens_filtered_sessions(page):
     page.click(".kpi.attn")
     page.wait_for_function("location.hash === '#sessions'")
     assert page.text_content(".seg button.on") == "Needs attention"
-    assert sorted(rows(page)) == ["beta-1", "gamma-1"]
+    assert rows(page) == ["beta-1"]
     page.click("#nav a[data-route=overview]")
     page.wait_for_selector(".kpis")
     page.click("a[data-go=sessions]")
@@ -422,12 +423,10 @@ def drop(folder, name, data):
 
 
 def install_marker(home):  # noqa: F811
-    import hashlib
+    from agentforeman.install import run
 
-    sha = hashlib.sha256(
-        (ROOT / "agentforeman" / "agentforeman_hook.py").read_bytes()
-    ).hexdigest()
-    drop(home["control"], "installed.json", {"installed_ms": 1, "hook_sha256": sha})
+    settings = home["claude"] / "settings.json"
+    assert run(str(settings), str(home["control"])) == 0
 
 
 def test_approve_from_the_attention_table(page, home, sleeper):  # noqa: F811
@@ -440,27 +439,27 @@ def test_approve_from_the_attention_table(page, home, sleeper):  # noqa: F811
         "created_ms": 0,
     }
     drop(home["control"] / "requests", "rq1.json", req)
-    page.wait_for_selector(".panel.attn tr[data-sid=sid-beta] [data-approve]")
+    button = page.locator(".panel.attn tr[data-sid=sid-beta] [data-review]")
+    button.wait_for()
     assert (
         page.text_content(".panel.attn tr[data-sid=sid-beta] .badge")
         == "Awaiting approval"
     )
-    page.click(".panel.attn tr[data-sid=sid-beta] .cell-main")
+    button.click()
     page.wait_for_selector("#drawer .approval [data-behavior=deny]")
     assert "sudo -n true" in page.text_content("#drawer .ap-cmd")
     page.keyboard.press("Escape")
     page.wait_for_selector("#drawer", state="hidden")
-    page.click(".panel.attn tr[data-sid=sid-beta] [data-behavior=allow]")
-    wait_for(lambda: (home["control"] / "decisions" / "rq1.json").exists())
+    button.click()
+    with page.expect_response("**/api/approve") as response:
+        page.click("#drawer .approval [data-behavior=allow]")
+    assert response.value.ok
+    assert response.value.request.post_data_json["revision"]
     assert (
         json.loads((home["control"] / "decisions" / "rq1.json").read_text())["behavior"]
         == "allow"
     )
-    assert page.is_hidden("#drawer"), "a button press must not also open the row"
-    page.wait_for_function(
-        "!document.querySelector('.panel.attn tr[data-sid=sid-beta] [data-approve]')",
-        timeout=10000,
-    )
+    page.wait_for_selector("[data-review=rq1]", state="detached")
 
 
 def test_reply_box_keeps_the_draft_through_live_updates(page, home, sleeper):  # noqa: F811
@@ -524,7 +523,7 @@ def test_stop_asks_to_confirm_then_stops(page, home):  # noqa: F811
     page.goto(page.url.split("#")[0] + "#subagents")
     stop = "#content tr[data-aid=aaa] [data-stop]"
     page.wait_for_selector(stop)
-    assert page.text_content("#ctl-state") == "Controls on"
+    assert page.text_content("#ctl-state") == "Controls configured"
     page.click(stop)
     page.wait_for_function(
         f"document.querySelector('{stop}').textContent === 'Confirm stop'"

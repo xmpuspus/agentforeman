@@ -312,7 +312,9 @@ table.grid { width: 100%; border-collapse: collapse; table-layout: fixed; }
 .top-tools { min-width: 0; }
 .sample-banner { margin: 14px 24px 0; align-self: flex-start; color: var(--attn); background: var(--attn-soft); border-radius: 5px; padding: 3px 7px; font-size: 12px; font-weight: 600; }
 .stale-banner { border: 1px solid var(--border-strong); border-radius: 7px; background: var(--danger-soft); padding: 9px 12px; }
-.queue-col-status { width: 150px; }
+.queue-col-status { width: 166px; }
+.attn .grid td:first-child { overflow: visible; }
+.ap-reason { overflow-wrap: anywhere; }
 .queue-col-session { width: 24%; }
 .queue-col-age { width: 70px; }
 .queue-col-action { width: 152px; }
@@ -339,6 +341,9 @@ table.grid { width: 100%; border-collapse: collapse; table-layout: fixed; }
 .batch-options .ap-h label { display: flex; align-items: start; gap: 5px; font-weight: 600; }
 .drawer-footer { border-top: 1px solid var(--border); padding: 10px 20px; display: flex; justify-content: flex-end; align-items: center; flex-wrap: wrap; gap: 10px; }
 .record-list, .source-list { list-style: none; margin: 0; padding: 0; }
+.rule-list { list-style: none; margin: 0; padding: 0; }
+.rule-list li { display: grid; grid-template-columns: minmax(0, 1fr) minmax(80px, max-content) max-content; gap: 8px; align-items: center; padding: 10px 14px; overflow-wrap: anywhere; }
+.rule-list li + li { border-top: 1px solid var(--border); }
 .record-list li, .source-list li { display: grid; grid-template-columns: max-content minmax(0, 1fr) max-content; gap: 10px; align-items: baseline; padding: 10px 14px; }
 .source-list li { grid-template-columns: minmax(85px, max-content) minmax(75px, max-content) minmax(0, 1fr); }
 .record-list li + li, .source-list li + li { border-top: 1px solid var(--border); }
@@ -354,6 +359,8 @@ table.grid { width: 100%; border-collapse: collapse; table-layout: fixed; }
   .top { height: auto; min-height: 56px; flex-wrap: wrap; padding: 8px 14px; gap: 6px; }
   .top-tools { flex-wrap: wrap; margin-left: auto; }
   .content { padding-inline: 14px; }
+  .attn .btn { min-height: 44px; }
+  .drawer .btn, .drawer .request-tabs .btn { min-height: 44px; }
   .attn .grid colgroup, .attn .grid thead { display: none; }
   .attn .grid, .attn .grid tbody { display: block; }
   .attn .grid tr { display: grid; grid-template-columns: 142px minmax(0, 1fr) minmax(32px, auto); padding: 9px 12px; gap: 6px 8px; }
@@ -384,7 +391,17 @@ table.grid { width: 100%; border-collapse: collapse; table-layout: fixed; }
   .tabs { gap: 10px; flex-wrap: wrap; padding-inline: 10px; }
   .record-list li { grid-template-columns: max-content minmax(0, 1fr); }
   .record-list li .btn { grid-column: 2; justify-self: start; }
+  .rule-list li { grid-template-columns: minmax(0, 1fr) max-content; }
+  .rule-list li > div { grid-column: 1 / -1; }
+  .rule-add { flex-wrap: wrap; }
+  .rule-add input { min-width: 0; }
   .source-list li { grid-template-columns: minmax(0, 1fr) max-content; }
   .source-list li .muted { grid-column: 1 / -1; }
   .main .panel:has(.grid):not(.attn) { overflow-x: auto; }
+}
+@media (max-height: 440px) {
+  .drawer { overflow-y: auto; }
+  .drawer .d-head, .drawer .d-body { flex: 0 0 auto; }
+  .drawer .d-body { overflow: visible; }
+  .drawer-footer { position: sticky; bottom: 0; background: var(--surface); }
 }

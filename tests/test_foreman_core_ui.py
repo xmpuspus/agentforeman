@@ -14,9 +14,8 @@ Selectors that the page must keep:
 import json
 
 import pytest
-from test_acceptance import ROOT, enc, home, state, wait_for  # noqa: F401
+from test_acceptance import ROOT, enc, home, signed, state, wait_for  # noqa: F401
 from test_foreman_core import append, call, make_team, procs, result  # noqa: F401
-from test_acceptance import signed
 from test_ui_e2e import browser, drop, page, portal, sleeper  # noqa: F401
 
 playwright = pytest.importorskip("playwright.sync_api")
@@ -46,7 +45,7 @@ def test_the_attention_row_shows_the_command_itself(page, home, sleeper):  # noq
         },
     )
     row = ".panel.attn tr[data-sid=sid-beta]"
-    page.wait_for_selector(f"{row} [data-approve]")
+    page.wait_for_selector(f"{row} [data-review]")
     assert "git push origin webhook-retries" in page.text_content(row)
 
 
@@ -64,8 +63,7 @@ def test_the_panel_shows_a_long_command_uncut(page, home, sleeper):  # noqa: F81
             "created_ms": 0,
         },
     )
-    page.wait_for_selector(".panel.attn tr[data-sid=sid-beta] [data-approve]")
-    page.click(".panel.attn tr[data-sid=sid-beta] .cell-main")
+    page.click(".panel.attn tr[data-sid=sid-beta] [data-review]")
     page.wait_for_selector("#drawer .ap-cmd")
     shown = page.text_content("#drawer .ap-cmd")
     assert shown.count("print('step')") == 120, "every line of the command shows"

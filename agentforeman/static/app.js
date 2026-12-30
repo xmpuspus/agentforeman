@@ -21,7 +21,18 @@ let ruleReview = null;
 let denialDraft = null;
 let reviewOpener = null;
 const submitting = new Set();
-let acknowledgedThrough = Number(localStorage.getItem("agentforeman-read-through")) || 0;
+const READ_STORAGE = "agentforeman-session-read-through";
+function readCursors() {
+  try {
+    const values = JSON.parse(localStorage.getItem(READ_STORAGE) || "[]");
+    if (Array.isArray(values)) return new Map(values.filter((row) => Array.isArray(row) && typeof row[0] === "string" && Number.isFinite(row[1])));
+  } catch (err) {
+    // The browser may disable local storage.
+  }
+  return new Map();
+}
+const readThrough = readCursors();
+const readKey = (a) => `${S?.demo ? "sample:" : ""}${a.provider || "claude"}:${a.session_id}`;
 let connection = { stale: false, last_success_ms: null };
 let allowHint = null; // { rid, rule } after Always allow added a rule while rules are off
 let ruleDraft = ""; // the rule typed on the Rules page, kept across live updates
@@ -84,7 +95,11 @@ const providerName = (provider) => provider === "codex" ? "Codex" : "Claude Code
 const approvalEntries = (list) => list.flatMap((agent) => approvalsOf(agent).map((request) => ({ agent, request })));
 const findApproval = (rid) => approvalEntries(S?.agents || []).find(({ request }) => request.request_id === rid);
 const matchesRequest = (request, revision) => (request.revision || "") === revision;
-const readyForReview = (request) => request.reviewable !== false && Boolean(request.revision) && !request.detail_cut;
+function readyForReview(request) {
+  if (!request.reviewable || !request.revision || request.detail_cut) return false;
+  if (["Edit", "Write", "MultiEdit"].includes(request.tool)) return Boolean(request.diff && !request.diff_note);
+  return Boolean(request.detail);
+}
 function stateOf(a) {
   if (approvalsOf(a).length) return "approval";
   if (a.attention) return Object.hasOwn(STATES, a.attention) ? a.attention : "uncertain";
@@ -292,7 +307,7 @@ function sessionsTable(list, mode) {
 }
 
 function openButton(a, cls = "btn sm", label = "Open") {
-  if (a.provider === "codex") return `<span class="muted">Use Codex</span>`;
+  if (a.provider === "codex" || a.entrypoint === "hook") return `<span class="muted">Use ${esc(providerName(a.provider))}</span>`;
   // aria-disabled preserves the tooltip for terminal sessions.
   if (a.entrypoint === "cli") return `<button class="${cls}" aria-disabled="true" data-terminal data-tip="Terminal session. Switch to its terminal.">Terminal</button>`;
   return `<button class="${cls}" data-open="${esc(a.session_id)}" data-tip="Bring the VS Code window forward and show this session.">${label}</button>`;
@@ -339,6 +354,7 @@ function requestBody(a, r) {
   const sub = (a.subagents || []).find((s) => s.agent_id === r.agent_id);
   const who = sub ? subTitle(sub) : r.agent_id || nameOf(a);
   return `<div class="ap-who"><strong>${esc(who)}</strong> · ${esc(providerName(r.provider || a.provider))}</div>
+    ${r.desc ? `<div class="ap-reason">${esc(r.desc)}</div>` : ""}
     <div class="ap-meta"><span>${esc(r.cwd || a.cwd || "Workspace unavailable")}</span><span>Request ${esc(r.request_id)}</span></div>
     ${r.detail ? `<pre class="ap-cmd">${esc(r.detail)}</pre>` : ""}
     ${r.detail_cut ? '<div class="ap-cut">The tool input is incomplete.</div>' : ""}
@@ -541,12 +557,12 @@ function historyPanel(list) {
   return `<section class="panel"><div class="panel-h"><h2>Decision history</h2><span class="count">Latest ${records.length}</span></div>${records.length ? `<ul class="record-list">${records.map((r) => {
     const agent = list.find((a) => a.session_id === r.session_id);
     const label = agent ? nameOf(agent) : r.session_id || "Session unavailable";
-    return `<li><time>${clock(r.at_ms)}</time><div><strong>${esc(statusLabel(r.status))}</strong><div class="muted">${esc(label)} · ${esc(providerName(r.provider))}${r.tool ? ` · ${esc(r.tool)}` : ""}${r.behavior ? ` · ${r.behavior === "allow" ? "Approve" : r.behavior === "deny" ? "Deny" : esc(r.behavior)}` : ""}</div></div>${agent ? `<button class="btn sm" data-view-change="${esc(agent.session_id)}">View session</button>` : ""}</li>`;
+    return `<li><time>${clock(r.at_ms)}</time><div><strong>${esc(statusLabel(r.status))}</strong>${r.result ? ` · ${r.result === "success" ? "Tool succeeded" : r.result === "error" ? "Tool returned an error" : esc(statusLabel(r.result))}` : ""}<div class="muted">${esc(label)} · ${esc(providerName(r.provider))}${r.tool ? ` · ${esc(r.tool)}` : ""}${r.behavior ? ` · ${r.behavior === "allow" ? "Approve" : r.behavior === "deny" ? "Deny" : esc(r.behavior)}` : ""}</div></div>${agent ? `<button class="btn sm" data-view-change="${esc(agent.session_id)}">View session</button>` : ""}</li>`;
   }).join("")}</ul>` : '<div class="empty">No recent decisions recorded.</div>'}</section>`;
 }
 function catchUpPanel(list) {
   const changes = list.flatMap((a) => (a.changes || []).map((c) => ({ ...c, agent: a })))
-    .filter((c) => c.at_ms > acknowledgedThrough).sort((a, b) => b.at_ms - a.at_ms);
+    .filter((c) => c.at_ms > (readThrough.get(readKey(c.agent)) || 0)).sort((a, b) => b.at_ms - a.at_ms);
   const count = changes.length > 12 ? `Latest 12 of ${changes.length}` : `${changes.length} updates`;
   return `<section class="panel catch-up"><div class="panel-h"><h2>While you were away</h2><span class="count">${count}</span><div class="tools"><button class="btn sm" data-mark-read${changes.length && !stale() ? "" : " disabled"}>Mark read</button></div></div>
     ${changes.length ? `<ul class="record-list">${changes.slice(0, 12).map((c) => `<li><time data-tip="${esc(stamp(c.at_ms))}">${since(c.at_ms)}</time><div><strong>${esc(c.label)}</strong><div class="muted">${esc(nameOf(c.agent))} · ${esc(Object.hasOwn(CHANGE_LABELS, c.kind) ? CHANGE_LABELS[c.kind] : c.kind || "Session event")}</div></div><button class="btn sm" data-view-change="${esc(c.agent.session_id)}">View session</button></li>`).join("")}</ul>` : '<div class="empty">No unread changes in these sessions.</div>'}
@@ -559,7 +575,9 @@ function sourceStatus() {
   const states = { ok: "Connected", missing: "Unavailable", disabled: "Off", partial: "Partial data", error: "Read failed", stale: "Stale" };
   return `<section class="panel source-panel" aria-labelledby="sources-title"><div class="panel-h"><h2 id="sources-title">Sources</h2>${stale() ? '<span class="badge b-error">Data is stale</span>' : ""}</div><ul class="source-list">${entries.filter(([key]) => sources[key]).map(([key, label]) => {
     const source = sources[key];
-    const state = Object.hasOwn(states, source.status) ? states[source.status] : source.status;
+    const state = key === "codex_hooks" && source.status === "ok"
+      ? (S.agents.some((a) => a.provider === "codex") ? "Events received" : "Configured")
+      : Object.hasOwn(states, source.status) ? states[source.status] : source.status;
     const last = source.last_ok_ms ? `Last successful read ${stamp(source.last_ok_ms)}.` : "";
     return `<li><strong>${label}</strong><span class="source-state">${esc(state)}</span><span class="muted">${esc(source.detail || "")}${last ? ` ${esc(last)}` : ""}</span></li>`;
   }).join("")}</ul></section>`;
@@ -711,10 +729,13 @@ function viewRules() {
   const sessionName = (sid) => (S.agents.find((a) => a.session_id === sid) || {}).name || sid || "-";
   const sw = `<button class="switch${R.enabled ? " on" : ""}" role="switch" aria-checked="${esc(R.enabled)}" data-rules-enabled data-tip="${R.enabled ? "Turn rules off. Every call goes to the page again." : "Turn rules on."}"><span class="knob"></span>${R.enabled ? "Rules on" : "Rules off"}</button>`;
   const items = R.items.length
-    ? `<table class="grid"><colgroup><col><col style="width:110px"><col style="width:80px"><col style="width:100px"></colgroup><thead><tr>${hth("Rule", "The calls that this rule allows.")}${hth("Added", "When the rule was added.", "num")}${hth("Hits", "Calls that this rule allowed.", "num")}${hth("Action", "Remove the rule.", "num")}</tr></thead><tbody>${R.items
-        .map((i) => `<tr><td class="mono" data-tip="${esc(i.rule)}">${esc(i.rule)}</td><td class="num" data-tip="${esc(stamp(i.added_ms))}">${since(i.added_ms)}</td><td class="num">${esc(i.hits)}</td><td class="num"><button class="btn sm" data-rule-remove="${esc(i.rule)}" data-tip="Remove this rule. Its calls go to the page again.">Remove</button></td></tr>`)
-        .join("")}</tbody></table>`
-    : `<div class="empty">No rules yet. Click Always allow on an approval card, or add a rule below.</div>`;
+    ? `<ul class="rule-list">${R.items.map((i) => {
+      const scope = i.cwd || (i.session_id ? `Session ${sessionName(i.session_id)}` : "All Claude Code sessions");
+      const expires = i.expires_ms ? (i.expires_ms > now() ? `Expires ${stamp(i.expires_ms)}` : "Expired") : "No expiry";
+      const mode = i.observe ? `${i.observed_hits || 0} matches observed` : `${i.hits || 0} calls allowed`;
+      return `<li><div><code>${esc(i.rule)}</code><div class="muted">${esc(scope)} · ${esc(expires)}</div></div><span>${i.observe ? "Observe" : "Allow"} · ${esc(mode)}</span><button class="btn sm" data-rule-remove="${esc(i.rule)}" data-rule-id="${esc(i.rule_id || "")}"${stale() ? " disabled" : ""}>Remove</button></li>`;
+    }).join("")}</ul>`
+    : '<div class="empty">Create a rule from an approval card or enter a rule below.</div>';
   const add = `<div class="rule-add"><input data-rule-input value="${esc(ruleDraft)}" placeholder="Bash(npm test) or Edit(/path/to/project/src/)" aria-label="New rule"><button class="btn" data-rule-add-input data-tip="Add this rule. Adding never turns rules on.">Add rule</button></div>`;
   const sug = R.suggestions.length
     ? `<table class="grid"><colgroup><col><col style="width:110px"><col style="width:100px"></colgroup><thead><tr>${hth("Rule", "A rule that would allow these calls.")}${hth("Approvals", "Times you approved calls with this rule key.", "num")}${hth("Action", "Add the rule.", "num")}</tr></thead><tbody>${R.suggestions
@@ -723,16 +744,16 @@ function viewRules() {
     : `<div class="empty">No suggestions. A call that you approve 3 times shows here.</div>`;
   const recent = R.recent.length
     ? `<table class="grid"><colgroup><col style="width:100px"><col style="width:200px"><col style="width:110px"><col><col style="width:220px"></colgroup><thead><tr>${hth("Time", "When the rule allowed the call.", "num")}${hth("Session", "The session that made the call.")}${hth("Tool", "The tool of the call.")}${hth("Call", "The command, file, or URL.")}${hth("Rule", "The rule that allowed it.")}</tr></thead><tbody>${R.recent
-        .map((e) => `<tr><td class="num" data-tip="${esc(stamp(e.at_ms))}">${clock(e.at_ms)}</td><td>${esc(sessionName(e.session_id))}</td><td><span class="tool">${esc(e.tool_name)}</span></td><td class="mono" data-tip="${esc(e.summary)}">${esc(e.summary)}</td><td class="mono">${esc(e.rule)}</td></tr>`)
+        .map((e) => `<tr><td class="num" data-tip="${esc(stamp(e.at_ms))}">${clock(e.at_ms)}</td><td>${esc(sessionName(e.session_id))}</td><td><span class="tool">${esc(e.tool_name)}</span><div class="cell-sub">${e.mode === "observe" ? "Observed" : "Allowed"}</div></td><td class="mono" data-tip="${esc(e.summary)}">${esc(e.summary)}</td><td class="mono">${esc(e.rule)}</td></tr>`)
         .join("")}</tbody></table>`
-    : `<div class="empty">No call was allowed by a rule yet.</div>`;
+    : `<div class="empty">No matches recorded.</div>`;
   const seg = Object.entries(GUARD)
     .map(([k, [l, t]]) => `<button data-guard="${k}" class="${mode === k ? "on" : ""}" data-tip="${esc(t)}">${l}</button>`)
     .join("");
-  return `<section class="panel"><div class="panel-h"><h2>Always allow rules</h2><span class="count">${R.items.length} rules</span><div class="tools">${sw}</div></div>
-      <p class="note">Rules approve matching tool calls at once, even while AgentForeman is closed. They are off until you turn them on here.</p>${items}${add}</section>
+  return `<section class="panel"><div class="panel-h"><h2>Tool permission rules</h2><span class="count">${R.items.length} rules</span><div class="tools">${sw}</div></div>
+      <p class="note">Allow rules run even while AgentForeman is closed. Observation rules record matches without approving them.</p>${items}${add}</section>
     <section class="panel"><div class="panel-h"><h2>Suggested rules</h2><span class="count">keys you approved 3 or more times</span></div>${sug}</section>
-    <section class="panel"><div class="panel-h"><h2>Calls that rules allowed</h2><span class="count">newest first, last 20</span></div>${recent}</section>
+    <section class="panel"><div class="panel-h"><h2>Rule matches</h2><span class="count">newest first, last 20</span></div>${recent}</section>
     <section class="panel"><div class="panel-h"><h2>Same-file guard</h2><span class="count">two sessions, one file</span><div class="tools"><div class="seg">${seg}</div></div></div>
       <p class="note">${esc(GUARD[mode][1])}</p></section>`;
 }
@@ -833,7 +854,7 @@ function workspaceDetails(a) {
   const w = a.workspace;
   if (!w) return "";
   const pathList = (paths) => `<ul>${paths.map((path) => `<li><code>${esc(path)}</code></li>`).join("")}</ul>`;
-  return `<section class="detail-section"><h4>Working tree</h4><p class="muted">${esc(w.branch || "Detached HEAD")}${w.revision ? ` · ${esc(w.revision.slice(0, 12))}` : ""}</p>
+  return `<section class="detail-section"><h4>Working tree</h4><p class="muted">${esc(w.branch || "Detached HEAD")}${w.revision ? ` · ${esc(w.revision.slice(0, 12))}` : ""}</p>${w.partial ? '<p class="muted">Some changed paths are outside this view.</p>' : ""}
     ${(w.changed || []).length ? `<h5>Changed paths</h5>${pathList(w.changed)}<p class="muted">The working tree does not show which agent made each change.</p>` : ""}
     ${(w.overlap || []).length ? `<h5>Potential merge overlap</h5>${pathList(w.overlap)}` : ""}
     ${(w.checks || []).length ? `<h5>Revision checks</h5><ul>${w.checks.map((check) => `<li>${esc(check.name)} · ${esc(check.status)}${check.revision && w.revision !== check.revision ? " · different revision" : ""}</li>`).join("")}</ul>` : ""}</section>`;
@@ -965,6 +986,9 @@ function renderDrawer() {
   const body = d.querySelector(".d-body");
   const top = body ? body.scrollTop : 0;
   d.innerHTML = batchReview ? batchDrawer() : ruleReview ? ruleDrawer() : s ? subagentDrawer(a, s) : sessionDrawer(a);
+  const heading = d.querySelector("h3");
+  heading.id = "drawer-heading";
+  heading.tabIndex = -1;
   setDrawerVisible(true);
   const nb = d.querySelector(".d-body");
   if (nb) nb.scrollTop = top;
@@ -976,11 +1000,7 @@ function setDrawerVisible(visible) {
 }
 function focusDrawer() {
   const heading = $("#drawer h3");
-  if (heading) {
-    heading.id = "drawer-heading";
-    heading.tabIndex = -1;
-    heading.focus({ preventScroll: true });
-  }
+  heading?.focus({ preventScroll: true });
 }
 function restoreReviewOpener() {
   const prior = reviewOpener;
@@ -1137,7 +1157,7 @@ async function post(path, body, retry = true) {
 async function openSession(sid) {
   const a = S && S.agents.find((x) => x.session_id === sid);
   if (!a) return;
-  if (a.provider === "codex") return toast("Open this session in Codex.");
+  if (a.provider === "codex" || a.entrypoint === "hook") return toast(`Open this session in ${providerName(a.provider)}.`);
   if (a.entrypoint === "cli") return toast("Terminal session. Switch to its terminal.");
   toast(`Opening ${nameOf(a)} in VS Code`);
   const r = await post("/api/open", { session_id: sid });
@@ -1372,8 +1392,19 @@ document.addEventListener("click", (e) => {
   const markRead = t.closest("[data-mark-read]");
   if (markRead) {
     if (stale()) return;
-    acknowledgedThrough = Math.round(now());
-    localStorage.setItem("agentforeman-read-through", String(acknowledgedThrough));
+    for (const a of agents()) {
+      const key = readKey(a);
+      const latest = Math.max(readThrough.get(key) || 0, ...(a.changes || []).map((c) => c.at_ms));
+      if (latest <= 0) continue;
+      readThrough.delete(key);
+      readThrough.set(key, latest);
+    }
+    while (readThrough.size > 300) readThrough.delete(readThrough.keys().next().value);
+    try {
+      localStorage.setItem(READ_STORAGE, JSON.stringify([...readThrough]));
+    } catch (err) {
+      // The mark still applies in this tab.
+    }
     return render();
   }
   const change = t.closest("[data-view-change]");
