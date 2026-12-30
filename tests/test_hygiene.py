@@ -203,8 +203,8 @@ def test_the_collector_forgets_sessions_that_ended(tmp_path):
     cwd = "/home/demo/code/app"
     project = claude / "projects" / re.sub(r"[^A-Za-z0-9]", "-", cwd)
     project.mkdir(parents=True)
-    # No <sessionId>.jsonl exists, so the collector takes the fallback path.
-    (project / "other.jsonl").write_text("")
+    # The transcript records its own session ID under a different file name.
+    (project / "alias.jsonl").write_text(json.dumps({"sessionId": "s-gone"}) + "\n")
     entry = {"pid": os.getpid(), "sessionId": "s-gone", "cwd": cwd, "startedAt": 0}
     reg = claude / "sessions" / "s-gone.json"
     reg.write_text(json.dumps(entry))

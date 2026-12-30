@@ -536,10 +536,12 @@ def test_your_turn_and_waiting_and_idle(server):
     st = state(server)
     b = by_name(st, "beta-1")
     assert b["status"] == "your_turn" and b["current_action"] is None
+    assert b["attention"] == "input"
     assert "open a PR" in b["last_message"]
     assert abs(b["since_ms"] - ms(-900)) < 1500
     c = by_name(st, "gamma-1")
     assert c["status"] == "waiting" and c["status_guess"] is True
+    assert c["attention"] == "uncertain"
     assert (
         c["current_action"]["tool"] == "Bash"
         and c["current_action"]["summary"] == "rm -rf build"

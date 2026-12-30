@@ -11,7 +11,7 @@ import sqlite3
 import subprocess
 import sys
 import time
-from collections import Counter
+from collections import Counter, deque
 from datetime import datetime
 from pathlib import Path
 
@@ -23,6 +23,11 @@ RECENT_ACTIONS = 8
 TIMELINE_ACTIONS = 40
 MESSAGE_CHARS = 4000
 KEEP_ACTIONS = 200
+KEEP_RESULTS = 1000
+KEEP_USAGE = 4000
+KEEP_CHANGES = 40
+ACTIVITY_MINUTES = 30
+MINUTE_MS = 60_000
 SUBAGENT_WINDOW_S = 6 * 3600
 SUBAGENT_QUIET_S = 120
 SUBAGENT_GONE_S = 15 * 60
@@ -36,8 +41,16 @@ HOOK_TEXT_CAP = 4000
 REPEAT_WINDOW = 8
 REPEAT_MIN = 4
 TEAM_HEAD_BYTES = 64 * 1024
+CODEX_LIMIT = 20
+QUESTION_END = re.compile(r"""\?["'`*_ )\]]*$""")
 PS_REFRESH_S = 3
 EDIT_WINDOW_MS = 30 * 60_000
+USAGE_FIELDS = {
+    "input": "input_tokens",
+    "output": "output_tokens",
+    "cache_read": "cache_read_input_tokens",
+    "cache_write": "cache_creation_input_tokens",
+}
 NO_RULES = {"enabled": False, "items": [], "suggestions": [], "recent": []}
 
 NOTICE = re.compile(r"<task-notification>(.*?)</task-notification>", re.S)
@@ -77,7 +90,7 @@ def parse_ts(value):
         return int(
             datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp() * 1000
         )
-    except ValueError:
+    except (ValueError, OverflowError, OSError):
         return None
 
 
@@ -99,9 +112,11 @@ def text_of(content):
         return content
     if isinstance(content, list):
         return "\n".join(
-            c.get("text", "")
+            c["text"]
             for c in content
-            if isinstance(c, dict) and c.get("type") == "text"
+            if isinstance(c, dict)
+            and c.get("type") == "text"
+            and isinstance(c.get("text"), str)
         )
     return ""
 
@@ -119,7 +134,10 @@ def message_text(text):
 
 def pid_alive(pid):
     try:
-        os.kill(int(pid), 0)
+        pid = int(pid)
+        if pid <= 0:
+            return False
+        os.kill(pid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
@@ -134,9 +152,9 @@ def add_bins(total, bins):
 
 
 def repeating(actions):
-    """The tool and target of at least 4 of the newest 8 calls, or None. A stuck agent loops so."""
+    """The tool and full target of at least four recent calls."""
     counts = Counter(
-        (a["tool"], a["summary"]) for a in actions[:REPEAT_WINDOW] if a["summary"]
+        (a["tool"], a["target"]) for a in actions[:REPEAT_WINDOW] if a.get("target")
     )
     if not counts:
         return None
@@ -160,26 +178,50 @@ class Tail:
         self.offset = None
         self.size = -1
         self.mtime = -1
+        self.identity = None
+        self.reset = False
+        self.partial = False
+        self.discard_partial = False
+        self.unavailable = False
 
     def read(self):
+        self.reset = False
         try:
             st = os.stat(self.path)
         except OSError:
+            self.unavailable = True
             return []
-        if st.st_size == self.size and st.st_mtime_ns == self.mtime:
+        identity = (st.st_dev, st.st_ino)
+        self.reset = self.identity is not None and (
+            identity != self.identity or st.st_size < self.size
+        )
+        if not self.reset and st.st_size == self.size and st.st_mtime_ns == self.mtime:
+            self.unavailable = False
             return []
-        first = self.offset is None or st.st_size < self.offset
+        first = self.offset is None or self.reset
         start = max(0, st.st_size - TAIL_BYTES) if first else self.offset
         try:
             with open(self.path, "rb") as f:
                 f.seek(start)
                 data = f.read(st.st_size - start)
         except OSError:
+            self.reset = False
+            self.unavailable = True
             return []
-        if first and start > 0:
+        self.identity = identity
+        self.unavailable = False
+        if first:
+            self.partial = start > 0
+            self.discard_partial = self.partial
+        if self.discard_partial:
             cut = data.find(b"\n")
-            data = data[cut + 1 :] if cut >= 0 else b""
-            start = st.st_size - len(data)
+            if cut == -1:
+                self.offset = st.st_size
+                self.size, self.mtime = st.st_size, st.st_mtime_ns
+                return []
+            self.discard_partial = False
+            data = data[cut + 1 :]
+            start += cut + 1
         end = data.rfind(b"\n") + 1
         self.offset = start + end
         self.size, self.mtime = st.st_size, st.st_mtime_ns
@@ -197,12 +239,19 @@ class Tail:
 class Transcript:
     """What one transcript says: actions, results, the last reply, and subagent completions."""
 
-    def __init__(self, path):
+    def __init__(self, path, cwd="", session_id=None):
         self.path = path
+        self.cwd = cwd
+        self.session_id = session_id
         self.tail = Tail(path)
+        self._reset()
+
+    def _reset(self):
         self.actions = {}
         self.order = []
         self.results = {}
+        self.activity_calls = {}
+        self.tool_calls = 0
         self.by_tool_use = {}
         self.by_task = {}
         self.last_assistant = None
@@ -210,24 +259,41 @@ class Transcript:
         self.last_entry_ms = None
         self.last_message = None
         self.last_prompt = None
+        self.user_after_assistant = False
         self.interrupted_ms = None
         self.model = None
         self.context_tokens = None
+        self.usage = dict.fromkeys(USAGE_FIELDS, 0)
+        self.usage_ids = {}
+        self.usage_trimmed = False
         self.titles = {}
-        self.edits = {}  # file path -> ts_ms of the newest edit call
+        self.edits = {}
+        self.pending_edits = {}
+        self.changes = deque(maxlen=KEEP_CHANGES)
 
     @property
     def title(self):
         return next((self.titles[k] for k in TITLE_ROWS if self.titles.get(k)), None)
 
+    @property
+    def partial(self):
+        return self.tail.partial or self.tail.unavailable or self.usage_trimmed
+
     def update(self):
-        for row in self.tail.read():
+        rows = self.tail.read()
+        if self.tail.reset:
+            self._reset()
+        for row in rows:
             self._take(row)
 
     def _take(self, row):
+        if self.session_id and (sid := row.get("sessionId")) and sid != self.session_id:
+            return
         if row.get("isSidechain") and "agentId" not in row:
             return
         kind = row.get("type")
+        if not isinstance(kind, str):
+            return
         if kind in TITLE_ROWS:
             text = " ".join(str(row.get(TITLE_ROWS[kind]) or "").split())
             if text:
@@ -238,19 +304,21 @@ class Transcript:
             self._notices(str(row.get("content") or ""), ts)
             return
         if kind == "attachment":
-            att = row.get("attachment") or {}
-            if att.get("type") == "queued_command":
+            att = row.get("attachment")
+            if isinstance(att, dict) and att.get("type") == "queued_command":
                 self._notices(str(att.get("prompt") or ""), ts)
             return
         if ts and kind in ("user", "assistant"):
             self.first_ms = min(self.first_ms or ts, ts)
             self.last_entry_ms = max(self.last_entry_ms or 0, ts)
-        msg = row.get("message") or {}
+        msg = row.get("message")
+        if not isinstance(msg, dict):
+            return
         content = msg.get("content")
         if kind == "user":
             self._take_user(content, ts, bool(row.get("isMeta")))
         elif kind == "assistant":
-            self._take_assistant(msg, content, ts)
+            self._take_assistant(msg, content, ts, row.get("uuid"))
 
     def _notices(self, text, ts):
         if "<task-notification>" not in text:
@@ -266,7 +334,10 @@ class Transcript:
                 if ident and (
                     ident not in store or (ts or 0) >= (store[ident][1] or 0)
                 ):
+                    store.pop(ident, None)
                     store[ident] = (status, ts)
+                    if len(store) > KEEP_RESULTS:
+                        store.pop(next(iter(store)))
 
     def _take_user(self, content, ts, meta=False):
         has_result = False
@@ -275,19 +346,18 @@ class Transcript:
                 if (
                     isinstance(c, dict)
                     and c.get("type") == "tool_result"
-                    and c.get("tool_use_id")
+                    and isinstance(c.get("tool_use_id"), str)
+                    and c["tool_use_id"]
                 ):
                     has_result = True
                     tid = c["tool_use_id"]
-                    self.results[tid] = (ts, bool(c.get("is_error")))
-                    act = self.actions.get(tid)
-                    if act:
-                        act.update(done=True, end_ms=ts, error=bool(c.get("is_error")))
+                    self._finish_tool(tid, ts, bool(c.get("is_error")))
         text = text_of(content)
         self._notices(text, ts)
         clean = " ".join(text.split())
         if clean.startswith("[Request interrupted"):
             self.interrupted_ms = ts or 0
+            self.user_after_assistant = True
         # isMeta rows hold skill text that Claude Code adds, not something the user typed.
         if (
             not has_result
@@ -296,28 +366,66 @@ class Transcript:
             and not clean.startswith(("<", "[Request interrupted", "Caveat"))
         ):
             self.last_prompt = clean[:200]
+            self.user_after_assistant = True
 
-    def _take_assistant(self, msg, content, ts):
+    def _change(self, at_ms, kind, label):
+        if at_ms is not None:
+            self.changes.append({"at_ms": at_ms, "kind": kind, "label": label})
+
+    def _finish_tool(self, tid, ts, error):
+        seen = tid in self.results
+        self.results[tid] = (ts, error)
+        if len(self.results) > KEEP_RESULTS:
+            self.results.pop(next(iter(self.results)))
+        act = self.actions.get(tid)
+        pending = self.pending_edits.pop(tid, None)
+        if pending and not error:
+            target, started = pending
+            at_ms = ts or started
+            self.edits[target] = max(self.edits.get(target, 0), at_ms)
+            self._change(at_ms, "edit", target)
+        if act:
+            act.update(done=True, end_ms=ts, error=error)
+            if not seen and (error or act["tool"] == "Bash"):
+                name = act["desc"] or act["summary"] or act["tool"]
+                self._change(ts, "failed" if error else "tool_result", name)
+
+    def _take_assistant(self, msg, content, ts, row_id=None):
         # A reply after an interruption means the agent runs again.
         self.interrupted_ms = None
+        self.user_after_assistant = False
         tool_ids = []
+        text = ""
         for c in content if isinstance(content, list) else []:
             if not isinstance(c, dict):
                 continue
-            if c.get("type") == "tool_use" and c.get("id"):
+            if (
+                c.get("type") == "tool_use"
+                and isinstance(c.get("id"), str)
+                and isinstance(c.get("name"), str)
+            ):
                 tid = c["id"]
                 tool_ids.append(tid)
+                is_new = tid not in self.actions and tid not in self.activity_calls
                 if tid not in self.actions:
                     self.order.append(tid)
                 inp = c.get("input") if isinstance(c.get("input"), dict) else {}
-                target = hook.file_path(inp)
-                if c.get("name") in hook.EDIT_TOOLS and target and ts:
-                    target = os.path.normpath(target)
-                    self.edits[target] = max(self.edits.get(target, 0), ts)
+                tool = c["name"]
+                target = self._target(tool, inp)
+                if is_new:
+                    self._count_tool(tid, ts)
                 result = self.results.get(tid)
+                if tool in hook.EDIT_TOOLS and target and ts and not result:
+                    self.pending_edits.setdefault(tid, (target, ts))
+                if tool in hook.EDIT_TOOLS and target and result and not result[1]:
+                    at_ms = result[0] or ts
+                    if at_ms and at_ms > self.edits.get(target, 0):
+                        self.edits[target] = at_ms
+                        self._change(at_ms, "edit", target)
                 self.actions[tid] = {
-                    "tool": c.get("name") or "",
-                    "summary": summarize(c.get("name"), inp),
+                    "tool": tool,
+                    "summary": summarize(tool, inp),
+                    "target": target,
                     "desc": str(inp.get("description") or "")[:120]
                     if c.get("name") == "Bash"
                     else "",
@@ -326,8 +434,10 @@ class Transcript:
                     "end_ms": result[0] if result else None,
                     "error": bool(result and result[1]),
                 }
-            elif c.get("type") == "text" and str(c.get("text", "")).strip():
-                self.last_message = message_text(c["text"])
+            elif c.get("type") == "text" and isinstance(c.get("text"), str):
+                if c["text"].strip():
+                    text = message_text(c["text"])
+                    self.last_message = text
         if len(self.order) > KEEP_ACTIONS:
             for tid in self.order[:-KEEP_ACTIONS]:
                 self.actions.pop(tid, None)
@@ -336,18 +446,53 @@ class Transcript:
             "stop": msg.get("stop_reason"),
             "ts_ms": ts,
             "tools": tool_ids,
+            "question": QUESTION_END.search(text) is not None,
         }
+        if msg.get("stop_reason") == "end_turn" and text:
+            self._change(ts, "agent_report", text)
         model = msg.get("model")
         if model and model != "<synthetic>":
             self.model = model
-        usage = msg.get("usage")
-        if isinstance(usage, dict):
-            keys = (
-                "input_tokens",
-                "cache_read_input_tokens",
-                "cache_creation_input_tokens",
-            )
-            self.context_tokens = sum(int(usage.get(k) or 0) for k in keys)
+        self._take_usage(msg.get("usage"), msg.get("id") or row_id)
+
+    def _target(self, tool, inp):
+        if tool == "Bash":
+            command = inp.get("command")
+            return command.strip() if isinstance(command, str) else ""
+        if tool == "Read" or tool in hook.EDIT_TOOLS:
+            value = hook.file_path(inp)
+            return os.path.normpath(os.path.join(self.cwd, value)) if value else ""
+        return summarize(tool, inp)
+
+    def _count_tool(self, tid, ts):
+        self.tool_calls += 1
+        if ts is not None:
+            self.activity_calls[tid] = ts
+
+    def _take_usage(self, raw, ident):
+        if not isinstance(raw, dict):
+            return
+        counts = {}
+        for key, field in USAGE_FIELDS.items():
+            count = raw.get(field)
+            if type(count) is int and count >= 0:
+                counts[key] = count
+        if not counts:
+            return
+        if isinstance(ident, str) and ident:
+            prev = self.usage_ids.pop(ident, {})
+            updated = {**prev, **counts}
+            self.usage_ids[ident] = updated
+            if len(self.usage_ids) > KEEP_USAGE:
+                self.usage_ids.pop(next(iter(self.usage_ids)))
+                self.usage_trimmed = True
+        else:
+            prev, updated = {}, counts
+        for key, count in updated.items():
+            self.usage[key] += count - prev.get(key, 0)
+        self.context_tokens = sum(
+            updated.get(key, 0) for key in ("input", "cache_read", "cache_write")
+        )
 
     def recent(self, n=RECENT_ACTIONS):
         return [
@@ -357,23 +502,40 @@ class Transcript:
         ]
 
     def activity(self, at_ms):
-        bins = [0] * 30
-        for t in self.order:
-            ts = self.actions[t]["ts_ms"]
-            if ts is not None and 0 <= at_ms - ts < 30 * 60_000:
-                bins[29 - int((at_ms - ts) // 60_000)] += 1
+        bins = [0] * ACTIVITY_MINUTES
+        for tid, ts in list(self.activity_calls.items()):
+            age = (at_ms - ts) // MINUTE_MS
+            if age >= ACTIVITY_MINUTES:
+                del self.activity_calls[tid]
+            elif age >= 0:
+                bins[ACTIVITY_MINUTES - 1 - age] += 1
         return bins
 
     def unanswered(self):
         la = self.last_assistant
-        return bool(la and any(t not in self.results for t in la["tools"]))
+        return bool(
+            la
+            and any(
+                t not in self.results and not self.actions.get(t, {}).get("done")
+                for t in la["tools"]
+            )
+        )
 
     def recent_edits(self, at_ms):
-        """Files edited in the last 30 minutes. Older ones leave memory too."""
+        """Return edits in the last 30 minutes with their observed state."""
         self.edits = {
-            p: t for p, t in self.edits.items() if at_ms - t <= EDIT_WINDOW_MS
+            p: t for p, t in self.edits.items() if 0 <= at_ms - t <= EDIT_WINDOW_MS
         }
-        return self.edits
+        self.pending_edits = {
+            tid: (p, t)
+            for tid, (p, t) in self.pending_edits.items()
+            if at_ms - t <= EDIT_WINDOW_MS
+        }
+        found = {p: {"last_ms": t, "state": "edited"} for p, t in self.edits.items()}
+        for p, t in self.pending_edits.values():
+            if 0 <= at_ms - t and t > found.get(p, {}).get("last_ms", 0):
+                found[p] = {"last_ms": t, "state": "pending"}
+        return found
 
 
 class Subagents:
@@ -410,13 +572,14 @@ class Subagents:
                 with open(
                     os.path.join(self.folder, f"agent-{agent_id}.meta.json")
                 ) as f:
-                    self.meta[agent_id] = json.load(f)
+                    data = json.load(f)
+                    self.meta[agent_id] = data if isinstance(data, dict) else {}
             except (OSError, ValueError):
                 self.meta[agent_id] = {}
         return self.meta[agent_id]
 
-    def view(self, parent, at_s):
-        """Returns the shown subagents, newest first, and how many changed in the window."""
+    def view(self, parent, at_s, cwd=""):
+        """Return displayed subagents and the number found in the time window."""
         found = []
         for name in self.files:
             path = os.path.join(self.folder, name)
@@ -430,7 +593,7 @@ class Subagents:
         total = len(found)
         loaded = []
         for mtime, agent_id, path in found[:SUBAGENTS_PER_SESSION]:
-            tr = self.transcripts.setdefault(agent_id, Transcript(path))
+            tr = self.transcripts.setdefault(agent_id, Transcript(path, cwd))
             tr.update()
             loaded.append((mtime, agent_id, self._meta(agent_id), tr))
         self.shown = [tr for *_, tr in loaded]
@@ -439,20 +602,27 @@ class Subagents:
         owner = {tid: aid for _, aid, _, tr in loaded for tid in tr.actions}
         views = []
         for mtime, agent_id, meta, tr in loaded:
-            parent_id = owner.get(meta.get("toolUseId"))
+            tool_use_id = meta.get("toolUseId")
+            parent_id = owner.get(tool_use_id) if isinstance(tool_use_id, str) else None
             if parent_id == agent_id:
                 parent_id = None
             caller = self.transcripts[parent_id] if parent_id else parent
             view = self._one(agent_id, meta, tr, caller, mtime, at_s)
             view["parent_agent_id"] = parent_id
-            view["depth"] = int(meta.get("spawnDepth") or (2 if parent_id else 1))
+            depth = meta.get("spawnDepth")
+            view["depth"] = depth if type(depth) is int else 2 if parent_id else 1
             views.append(view)
+        keep = {aid for _, aid, _, _ in loaded}
+        self.transcripts = {k: tr for k, tr in self.transcripts.items() if k in keep}
+        self.meta = {k: data for k, data in self.meta.items() if k in keep}
         return views, total
 
     @staticmethod
     def _finish(agent_id, meta, tr, caller, mtime, at_s):
         """Returns (done, outcome, ended_ms) for one subagent."""
         tool_use_id = meta.get("toolUseId")
+        if not isinstance(tool_use_id, str):
+            tool_use_id = None
         if meta.get("requestShape") == "background":
             notice = (
                 caller.by_task.get(agent_id) or caller.by_tool_use.get(tool_use_id)
@@ -487,7 +657,12 @@ class Subagents:
         else:
             done, outcome, ended = cls._finish(agent_id, meta, tr, caller, mtime, at_s)
             state = "done" if done else "running"
-        start_call = caller.actions.get(meta.get("toolUseId")) if caller else None
+        tool_use_id = meta.get("toolUseId")
+        start_call = (
+            caller.actions.get(tool_use_id)
+            if caller and isinstance(tool_use_id, str)
+            else None
+        )
         recent = tr.recent(RECENT_ACTIONS)
         return {
             "agent_id": agent_id,
@@ -500,11 +675,14 @@ class Subagents:
             "outcome": outcome,
             "started_ms": (start_call or {}).get("ts_ms") or tr.first_ms,
             "ended_ms": ended,
-            "tool_calls": len(tr.order),
+            "tool_calls": tr.tool_calls,
             "last_action": recent[0] if recent else None,
             "recent_actions": recent,
             "last_message": tr.last_message,
             "activity": tr.activity(at_ms),
+            "partial": tr.partial,
+            "usage": dict(tr.usage) if tr.context_tokens is not None else None,
+            "changes": list(tr.changes),
             "updated_ms": int(mtime * 1000),
         }
 
@@ -680,7 +858,7 @@ class Teams:
         self.edits = {}
         for team, lead, m, path in found:
             tr = self.transcripts.get(path) or self.transcripts.setdefault(
-                path, Transcript(path)
+                path, Transcript(path, str(m.get("cwd") or ""))
             )
             tr.update()
             alive = self._alive(cmds, team, lead, m)
@@ -723,11 +901,15 @@ class Teams:
             "outcome": outcome,
             "started_ms": epoch_ms(m.get("joinedAt")) or tr.first_ms,
             "ended_ms": ended,
-            "tool_calls": len(tr.order),
+            "tool_calls": tr.tool_calls,
             "last_action": recent[0] if recent else None,
             "recent_actions": recent,
             "last_message": tr.last_message,
             "activity": tr.activity(int(at_s * 1000)),
+            "partial": tr.partial,
+            "usage": dict(tr.usage) if tr.context_tokens is not None else None,
+            "changes": list(tr.changes),
+            "cwd": str(m.get("cwd") or ""),
             "updated_ms": int(mtime * 1000),
             "parent_agent_id": None,
             "depth": 1,
@@ -747,12 +929,27 @@ class Collector:
         self.fallback = {}
         self.codex_cache = (0.0, [])
         self.codex_error = None
+        self.sources = {}
         # Request id -> (diff, note). A Write diff opens the file, so each request reads it once.
         self.diffs = {}
         self.diffs_seen = set()
 
+    def _source(self, name, status, detail, at_ms=None):
+        self.sources[name] = {
+            "status": status,
+            "detail": detail,
+            "last_ok_ms": (
+                at_ms or now_ms()
+                if status in ("ok", "partial")
+                else self.sources.get(name, {}).get("last_ok_ms")
+            ),
+        }
+
     def direct_path(self, entry):
-        if not entry.get("cwd") or not entry.get("sessionId"):
+        cwd, sid = entry.get("cwd"), entry.get("sessionId")
+        if not isinstance(cwd, str) or not cwd or not isinstance(sid, str):
+            return None
+        if not sid or "/" in sid or "\x00" in sid:
             return None
         return str(
             self.claude
@@ -765,16 +962,23 @@ class Collector:
         folder = self.claude / "sessions"
         try:
             names = {n for n in os.listdir(folder) if n.endswith(".json")}
-        except OSError:
+        except FileNotFoundError:
+            self._source("claude", "missing", "Claude session registry was not found.")
             return []
+        except OSError:
+            self._source(
+                "claude", "error", "Could not read the Claude session registry."
+            )
+            return self._live_registry()
         for gone in set(self.registry) - names:
             del self.registry[gone]
-        live = []
+        incomplete = False
         for name in names:
             path = folder / name
             try:
                 mtime = os.stat(path).st_mtime_ns
             except OSError:
+                incomplete = True
                 continue
             cached = self.registry.get(name)
             if not cached or cached[0] != mtime:
@@ -782,12 +986,48 @@ class Collector:
                     with open(path) as f:
                         cached = (mtime, json.load(f))
                 except (OSError, ValueError):
+                    incomplete = True
                     continue
                 self.registry[name] = cached
-            entry = cached[1]
-            if isinstance(entry, dict) and entry.get("pid") and pid_alive(entry["pid"]):
-                live.append(entry)
-        return live
+                incomplete = incomplete or not isinstance(cached[1], dict)
+        self._source(
+            "claude",
+            "partial" if incomplete else "ok",
+            "Some session records could not be read."
+            if incomplete
+            else "Local session registry",
+        )
+        return self._live_registry()
+
+    def _live_registry(self):
+        return [
+            e
+            for _, e in self.registry.values()
+            if isinstance(e, dict)
+            and isinstance(e.get("sessionId"), str)
+            and (pid := e.get("pid"))
+            and pid_alive(pid)
+        ]
+
+    @staticmethod
+    def _matches_session(path, sid):
+        try:
+            with open(path, "rb") as stream:
+                head = stream.read(TEAM_HEAD_BYTES)
+        except OSError:
+            return False
+        identities = set()
+        for line in head.splitlines():
+            if b'"sessionId"' not in line:
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            value = row.get("sessionId") if isinstance(row, dict) else None
+            if isinstance(value, str) and value:
+                identities.add(value)
+        return identities == {sid}
 
     def _transcript_path(self, entry, claimed):
         direct = self.direct_path(entry)
@@ -804,15 +1044,20 @@ class Collector:
         ):
             return hit[1] if hit[1] not in claimed else None
         folder = os.path.dirname(direct)
-        started = (entry.get("startedAt") or 0) / 1000
+        started = (epoch_ms(entry.get("startedAt")) or 0) / 1000
         best = None
         try:
             for name in os.listdir(folder):
                 path = os.path.join(folder, name)
                 if not name.endswith(".jsonl") or path in claimed:
                     continue
-                mtime = os.stat(path).st_mtime
-                if mtime >= started and (best is None or mtime > best[0]):
+                try:
+                    mtime = os.stat(path).st_mtime
+                except OSError:
+                    continue
+                if mtime < started or (best and mtime <= best[0]):
+                    continue
+                if self._matches_session(path, sid):
                     best = (mtime, path)
         except OSError:
             pass
@@ -830,9 +1075,18 @@ class Collector:
             return cached
         threads = []
         state_db = self.codex / "state_5.sqlite"
-        if state_db.exists():
+        try:
+            state_db.stat()
+        except FileNotFoundError:
+            self._source("codex", "missing", "Codex state_5.sqlite was not found.")
+        except OSError:
+            self._source("codex", "error", "Could not read the Codex state database.")
+            threads = cached
+        else:
             try:
-                con = sqlite3.connect(f"file:{state_db}?mode=ro", uri=True, timeout=1)
+                con = sqlite3.connect(
+                    f"{state_db.absolute().as_uri()}?mode=ro", uri=True, timeout=1
+                )
                 try:
                     cols = self._columns(con, "threads")
                     extra = [
@@ -841,14 +1095,18 @@ class Collector:
                     ]
                     rows = con.execute(
                         f"select id, title, cwd, model, updated_at_ms, {extra[0]}, {extra[1]} from threads "
-                        "where archived = 0 and updated_at_ms >= ? order by updated_at_ms desc limit 20",
-                        (now_ms() - CODEX_WINDOW_MS,),
+                        "where archived = 0 and updated_at_ms >= ? "
+                        "order by updated_at_ms desc limit ?",
+                        (now_ms() - CODEX_WINDOW_MS, CODEX_LIMIT),
                     ).fetchall()
                     parents = {}
-                    if self._columns(con, "thread_spawn_edges"):
+                    if rows and self._columns(con, "thread_spawn_edges"):
+                        slots = ", ".join("?" for _ in rows)
                         parents = dict(
                             con.execute(
-                                "select child_thread_id, parent_thread_id from thread_spawn_edges"
+                                "select child_thread_id, parent_thread_id "
+                                f"from thread_spawn_edges where child_thread_id in ({slots})",
+                                [r[0] for r in rows],
                             )
                         )
                 finally:
@@ -867,13 +1125,20 @@ class Collector:
                     }
                     for r in rows
                 ]
+                self._source("codex", "ok", "Recent local thread history")
             except sqlite3.Error as e:
                 self._codex_failed(state_db, e)
-                threads = []
+                self._source(
+                    "codex", "error", "Codex state database could not be read."
+                )
+                threads = cached
         hist_db = self.codex / "thread_history_1.sqlite"
-        if threads and hist_db.exists():
+        if threads and self.sources["codex"]["status"] == "ok":
             try:
-                con = sqlite3.connect(f"file:{hist_db}?mode=ro", uri=True, timeout=1)
+                hist_db.stat()
+                con = sqlite3.connect(
+                    f"{hist_db.absolute().as_uri()}?mode=ro", uri=True, timeout=1
+                )
                 try:
                     for t in threads:
                         row = con.execute(
@@ -883,8 +1148,15 @@ class Collector:
                         t["status"] = row[0] if row else None
                 finally:
                     con.close()
-            except sqlite3.Error as e:
+            except FileNotFoundError:
+                self._source(
+                    "codex", "partial", "Local thread turn history was not found."
+                )
+            except (sqlite3.Error, OSError) as e:
                 self._codex_failed(hist_db, e)
+                self._source(
+                    "codex", "partial", "Local thread turn history could not be read."
+                )
         self.codex_cache = (time.time(), threads)
         return threads
 
@@ -911,11 +1183,7 @@ class Collector:
                 "guard": "warn",
             }
         waiting = ctl.waiting()
-        replies = ctl.pending_replies()
-        # A reply that no live hook waits for can never arrive, so drop it.
-        for sid in set(replies) - set(waiting):
-            (ctl.dir / "replies" / f"{sid}.json").unlink(missing_ok=True)
-            del replies[sid]
+        replies = ctl.pending_replies(waiting)
         notes, delivered = ctl.notes()
         requests = ctl.requests()
         return {
@@ -943,7 +1211,7 @@ class Collector:
         mates, mate_paths = self.teams.view(
             {e.get("sessionId") for e in live}, at_ms / 1000
         )
-        if self.control:
+        if self.control and self.sources["claude"]["status"] == "ok":
             alive = {e.get("sessionId") for e in live} | {
                 s["agent_id"]
                 for subs in mates.values()
@@ -964,7 +1232,7 @@ class Collector:
         }
         live = sorted(
             (e for e in live if e.get("sessionId") not in mate_ids),
-            key=lambda x: x.get("startedAt") or 0,
+            key=lambda x: epoch_ms(x.get("startedAt")) or 0,
         )
         direct = {p for p in map(self.direct_path, live) if p}
         agents, edits, used = [], [], set()
@@ -976,7 +1244,7 @@ class Collector:
             if path:
                 used.add(path)
                 tr = self.transcripts.get(path) or self.transcripts.setdefault(
-                    path, Transcript(path)
+                    path, Transcript(path, e.get("cwd") or "", e.get("sessionId"))
                 )
                 tr.update()
             agents.append(
@@ -988,20 +1256,56 @@ class Collector:
         self._forget_ended(live, used)
         self.diffs = {k: v for k, v in self.diffs.items() if k in self.diffs_seen}
         files = self._shared(agents, edits)
-        if self.control:
+        if self.control and self.sources["claude"]["status"] in ("ok", "partial"):
             self.control.write_edits(files)
         counts = {"working": 0, "your_turn": 0, "waiting": 0, "idle": 0}
         for a in agents:
             counts[a["status"]] += 1
+        codex = self.codex_threads()
         return {
             "generated_at": at_ms,
             "agents": agents,
-            "codex": self.codex_threads(),
+            "codex": codex,
+            "approvals": [r for a in agents for r in a["approvals"]],
+            "history": self._history(agents),
+            "sources": {name: dict(info) for name, info in self.sources.items()},
             "counts": counts,
             "controls_installed": self.ctl["installed"],
             "rules": self.ctl["rules"],
             "guard": {"mode": self.ctl["guard"]},
         }
+
+    def _history(self, agents):
+        if self.control is None:
+            return []
+        targets = {}
+        for a in agents:
+            sid = a["session_id"]
+            targets[(sid, None)] = self.transcripts.get(a["transcript"])
+            transcript = a["transcript"]
+            if transcript:
+                folder = os.path.splitext(transcript)[0] + "/subagents"
+                subs = self.subagents.get(folder)
+                if subs:
+                    targets.update(
+                        {(sid, aid): tr for aid, tr in subs.transcripts.items()}
+                    )
+        targets.update(
+            {(Path(path).stem, None): tr for path, tr in self.teams.transcripts.items()}
+        )
+        history = []
+        for record in self.control.history():
+            target = (record.get("session_id"), record.get("agent_id") or None)
+            tr = targets.get(target) if record.get("provider") == "claude" else None
+            result = tr.results.get(record.get("tool_use_id")) if tr else None
+            if result:
+                record = {
+                    **record,
+                    "result": "error" if result[1] else "success",
+                    "result_ms": result[0],
+                }
+            history.append(record)
+        return history
 
     def _forget_ended(self, live, used):
         """Drops the subagent trackers and fallback paths of sessions that ended, so a server
@@ -1022,8 +1326,9 @@ class Collector:
         )
         found = {}
         for t in ([tr] if tr else []) + (sa.shown if sa else []):
-            for p, ms in t.recent_edits(at_ms).items():
-                found[p] = max(found.get(p, 0), ms)
+            for p, info in t.recent_edits(at_ms).items():
+                if p not in found or found[p]["last_ms"] < info["last_ms"]:
+                    found[p] = info
         return found
 
     def _shared(self, agents, edits):
@@ -1032,17 +1337,21 @@ class Collector:
         owners += [(sid, name, e) for sid, (name, e) in self.teams.edits.items()]
         files = {}
         for sid, name, e in owners:
-            for p, ms in e.items():
+            for p, info in e.items():
                 files.setdefault(p, []).append(
-                    {"session_id": sid, "name": name, "last_ms": ms}
+                    {"session_id": sid, "name": name, **info}
                 )
         for a, e in zip(agents, edits):
             a["shared_files"] = [
-                {"path": p, "with": others}
+                {"path": p, "state": e[p]["state"], "with": others}
                 for p in sorted(e)
                 if (
                     others := [
-                        {"session_id": x["session_id"], "name": x["name"]}
+                        {
+                            "session_id": x["session_id"],
+                            "name": x["name"],
+                            "state": x["state"],
+                        }
                         for x in files[p]
                         if x["session_id"] != a["session_id"]
                     ]
@@ -1064,38 +1373,73 @@ class Collector:
                 e.get("statusUpdatedAt") or (tr.last_entry_ms if tr else None),
             )
         if reg == "waiting":
-            return "waiting", False, la["ts_ms"] if la else None
+            return (
+                "waiting",
+                False,
+                e.get("statusUpdatedAt") or (la["ts_ms"] if la else None),
+            )
+        if tr and tr.user_after_assistant:
+            return "idle", False, tr.last_entry_ms
         if la and la["stop"] == "end_turn":
             return "your_turn", False, la["ts_ms"]
         if tr and tr.unanswered():
             return "waiting", True, la["ts_ms"]
         return "idle", False, tr.last_entry_ms if tr else None
 
+    @staticmethod
+    def _attention(e, tr, status, approval):
+        if approval:
+            return "approval"
+        reason = str(e.get("waitingFor") or "").strip().casefold()
+        if e.get("status") == "waiting":
+            if reason in ("permission prompt", "sandbox request"):
+                return "approval"
+            if reason in ("input needed", "worker request", "dialog open"):
+                return "input"
+        if status in ("your_turn", "waiting") and tr and not tr.user_after_assistant:
+            if tr.last_assistant and tr.last_assistant["question"]:
+                return "input"
+        if status == "your_turn" or e.get("state") == "done":
+            return "finished"
+        if status == "waiting":
+            return "uncertain"
+        return None
+
     def _approval(self, req, cwd):
+        from agentforeman.control import request_revision, reviewable
+
         inp = req.get("tool_input") if isinstance(req.get("tool_input"), dict) else {}
         tool = req.get("tool_name") or ""
         detail = str(inp.get("command") or inp.get("file_path") or inp.get("url") or "")
         key = hook.rule_key(tool, inp)
         rid = req.get("id")
-        if rid not in self.diffs:
-            self.diffs[rid] = approval_diff(tool, inp, cwd)
-        self.diffs_seen.add(rid)
-        diff, note = self.diffs[rid]
+        revision = request_revision(req)
+        diff_key = (rid, revision, cwd)
+        if diff_key not in self.diffs:
+            self.diffs[diff_key] = approval_diff(tool, inp, cwd)
+        self.diffs_seen.add(diff_key)
+        diff, note = self.diffs[diff_key]
         similar = sum(1 for r, k in self.ctl["keys"] if k == key and r.get("id") != rid)
         return {
             "request_id": rid,
+            "revision": revision,
+            "reviewable": reviewable(req),
+            "session_id": req.get("session_id"),
+            "provider": req.get("provider") or "claude",
+            "cwd": req.get("cwd") or cwd,
             "tool": tool,
             "summary": summarize(tool, inp),
             # The whole stored command, because Approve runs exactly this.
             "detail": detail,
-            "detail_cut": len(detail) >= HOOK_TEXT_CAP,
+            "detail_cut": bool(req.get("input_truncated"))
+            or len(detail) >= HOOK_TEXT_CAP,
             "desc": str(inp.get("description") or "")[:200],
             "agent_id": req.get("agent_id"),
             "created_ms": req.get("created_ms"),
             "diff": diff,
             "diff_note": note,
             "rule_key": key,
-            "rule_ok": hook.rule_valid(key),
+            "rule_ok": not req.get("provider") == "codex" and hook.rule_valid(key),
             "similar": similar,
         }
 
@@ -1152,15 +1496,25 @@ class Collector:
     def _agent(self, e, tr, path, at_ms, mates=()):
         status, guess, since = self._status(e, tr)
         sid = e.get("sessionId") or ""
-        reqs = list(self.ctl["requests"].get(sid) or [])
-        # A split-pane teammate asks in its own session, which shows only under its lead.
+        cwd = e.get("cwd") or ""
+        approvals = [
+            self._approval(r, cwd)
+            for r in self.ctl["requests"].get(sid, [])
+            if r.get("provider") != "codex"
+        ]
+        # Display the teammate under its lead. Revision still covers the original request.
         for m in mates:
-            got = self.ctl["requests"].get(m["agent_id"]) or []
-            reqs += [{**r, "agent_id": m["agent_id"]} for r in got]
-        reqs.sort(key=lambda r: r.get("created_ms") or 0)
-        approval = self._approval(reqs[0], e.get("cwd") or "") if reqs else None
+            for r in self.ctl["requests"].get(m["agent_id"], []):
+                if r.get("provider") != "codex":
+                    item = self._approval(r, m.get("cwd") or cwd)
+                    approvals.append({**item, "agent_id": m["agent_id"]})
+        approvals.sort(key=lambda r: (r["created_ms"] or 0, r["request_id"] or ""))
+        approval = approvals[0] if approvals else None
         if approval:
             status, guess, since = "waiting", False, approval["created_ms"]
+        attention = self._attention(e, tr, status, approval)
+        # A daisy chain of reply hooks does not make a completed turn a question.
+        waiting = self.ctl["waiting"].get(sid) or {}
         current = None
         if tr and status in ("working", "waiting"):
             pending = next((a for a in tr.recent(KEEP_ACTIONS) if not a["done"]), None)
@@ -1171,7 +1525,7 @@ class Collector:
             folder = os.path.join(os.path.splitext(path)[0], "subagents")
             sa = self.subagents.setdefault(folder, Subagents(folder))
             sa.update()
-            subs, total = sa.view(tr, at_ms / 1000)
+            subs, total = sa.view(tr, at_ms / 1000, cwd)
         subs, total = subs + list(mates), total + len(mates)
         self._sub_controls(subs)
         busy = e.get("status") == "busy"
@@ -1186,7 +1540,6 @@ class Collector:
         busy_subs = [s["updated_ms"] for s in subs if s["state"] == "running"]
         last_entry = tr.last_entry_ms if tr else None
         stamps = [t for t in [last_entry, *busy_subs] if t]
-        cwd = e.get("cwd") or ""
         installed = self.ctl["installed"]
         bridge = e.get("bridgeSessionId")
         return {
@@ -1201,6 +1554,14 @@ class Collector:
             "status": status,
             "status_guess": guess,
             "since_ms": since,
+            "attention": attention,
+            "attention_id": (
+                approval["request_id"]
+                if approval
+                else f"{sid}:{attention}:{since or waiting.get('id') or ''}"
+                if attention
+                else None
+            ),
             "current_action": current,
             "recent_actions": tr.recent() if tr else [],
             "last_action": (tr.recent(1) or [None])[0] if tr else None,
@@ -1211,6 +1572,15 @@ class Collector:
             "team_activity": team,
             "model": tr.model if tr else None,
             "context_tokens": tr.context_tokens if tr else None,
+            "usage": dict(tr.usage) if tr and tr.context_tokens is not None else None,
+            "partial": (
+                tr is None
+                or tr.partial
+                or total > len(subs)
+                or any(s.get("partial") for s in subs)
+            ),
+            "coverage_since_ms": tr.first_ms if tr else None,
+            "changes": self._changes(tr, subs),
             "transcript": path,
             "subagents": subs,
             "subagents_total": total,
@@ -1218,8 +1588,10 @@ class Collector:
             "last_entry_ms": last_entry,
             "last_activity_ms": max(stamps) if stamps else None,
             "approval": approval,
-            "approvals_waiting": len(reqs),
-            "reply_ready": sid in self.ctl["waiting"],
+            "approvals": approvals,
+            "approvals_waiting": len(approvals),
+            "reply_ready": bool(waiting),
+            "reply_id": waiting.get("id"),
             "reply_pending": self.ctl["replies"].get(sid),
             "busy": busy,
             "note": self._note(sid),
@@ -1231,3 +1603,20 @@ class Collector:
             if isinstance(bridge, str) and bridge.startswith("session_")
             else None,
         }
+
+    @staticmethod
+    def _changes(tr, subs):
+        items = list(tr.changes) if tr else []
+        for s in subs:
+            items.extend(s.get("changes", []))
+            if s["ended_ms"]:
+                items.append(
+                    {
+                        "at_ms": s["ended_ms"],
+                        "kind": "subagent",
+                        "label": f"{s['name']} · {s['outcome']}",
+                    }
+                )
+        return sorted(items, key=lambda item: item["at_ms"], reverse=True)[
+            :KEEP_CHANGES
+        ]
