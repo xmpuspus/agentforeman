@@ -34,16 +34,17 @@
           <kbd>/</kbd>
         </div>
         <select id="project-filter" aria-label="Project" data-tip="Filter by project folder."></select>
-        <button id="notify" class="btn" type="button" data-tip="Desktop alert when a session needs input.">Alerts off</button>
+        <button id="notify" class="btn" type="button" data-tip="Desktop alert for new decisions.">Alerts off</button>
         <button id="theme" class="btn" type="button" data-tip="Switch between the light and dark theme.">Switch to dark</button>
       </div>
     </header>
-    <div class="content" id="content"></div>
+    <div id="sample-banner" class="sample-banner" hidden>Sample data</div>
+    <main class="content" id="content"></main>
   </div>
 </div>
 
 <div class="scrim" id="scrim" hidden></div>
-<aside class="drawer" id="drawer" aria-label="Session details" hidden></aside>
+<aside class="drawer" id="drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-heading" hidden></aside>
 <div id="tip" class="tip" role="tooltip" hidden></div>
 <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 <script src="/app.js"></script>

@@ -16,10 +16,16 @@ let drawer = null; // { sid, aid } where aid is set for a subagent drawer
 let drawerTab = "timeline";
 let selected = null;
 let confirmStop = null; // { aid, until } while a Stop button asks to confirm; aid is session:<id> for a session
-let confirmSimilar = null; // { rid, until } while "Approve all" asks to confirm
+let batchReview = null;
+let ruleReview = null;
+let denialDraft = null;
+let reviewOpener = null;
+const submitting = new Set();
+let acknowledgedThrough = Number(localStorage.getItem("agentforeman-read-through")) || 0;
+let connection = { stale: false, last_success_ms: null };
 let allowHint = null; // { rid, rule } after Always allow added a rule while rules are off
 let ruleDraft = ""; // the rule typed on the Rules page, kept across live updates
-const drafts = {}; // reply text per session, kept across live updates
+const replyDrafts = new Map(); // Session ID to draft text and waiting turn
 const steerDrafts = {}; // steering note text per session or subagent
 let TOKEN = document.querySelector('meta[name="foreman-token"]')?.content || "";
 const filt = { q: "", project: "", status: "all" };
@@ -63,17 +69,27 @@ function modelName(m) {
 // Session triage state. The rank is the triage order.
 const STATES = {
   input: { label: "Needs input", cls: "b-input", rank: 0, tip: "Turn ended. Waiting for your reply." },
-  approval: { label: "Awaiting approval", cls: "b-approval", rank: 1, tip: "A tool call has no result yet. Likely a permission prompt." },
+  approval: { label: "Awaiting approval", cls: "b-approval", rank: 1, tip: "A provider or hook reports a permission request." },
+  finished: { label: "Finished", cls: "b-done", rank: 5, tip: "The turn ended." },
+  uncertain: { label: "Check status", cls: "b-stalled", rank: 4, tip: "The available events do not confirm a block." },
   stalled: { label: "Stalled", cls: "b-stalled", rank: 2, tip: "Busy, but no new event from the session or its subagents in 10+ min." },
   running: { label: "Running", cls: "b-running", rank: 3, tip: "Busy per Claude Code." },
   idle: { label: "Idle", cls: "b-idle", rank: 4, tip: "Nothing pending." },
   parked: { label: "Parked", cls: "b-parked", rank: 5, tip: "Turn ended over 6h ago. Kept out of the attention queue." },
 };
 const lastActive = (a) => a.last_activity_ms ?? a.last_entry_ms ?? a.since_ms;
+const approvalsOf = (a) => a.approvals || (a.approval ? [a.approval] : []);
+const stale = () => Boolean(S?.stale || connection.stale);
+const providerName = (provider) => provider === "codex" ? "Codex" : "Claude Code";
+const approvalEntries = (list) => list.flatMap((agent) => approvalsOf(agent).map((request) => ({ agent, request })));
+const findApproval = (rid) => approvalEntries(S?.agents || []).find(({ request }) => request.request_id === rid);
+const matchesRequest = (request, revision) => (request.revision || "") === revision;
+const readyForReview = (request) => request.reviewable !== false && Boolean(request.revision) && !request.detail_cut;
 function stateOf(a) {
-  if (a.approval) return "approval";
-  if (a.status === "waiting") return a.status_guess ? "approval" : "input";
-  if (a.status === "your_turn") return a.since_ms != null && now() - a.since_ms > PARKED_MS ? "parked" : "input";
+  if (approvalsOf(a).length) return "approval";
+  if (a.attention) return Object.hasOwn(STATES, a.attention) ? a.attention : "uncertain";
+  if (a.status === "waiting") return a.status_guess ? "uncertain" : "input";
+  if (a.status === "your_turn") return a.since_ms != null && now() - a.since_ms > PARKED_MS ? "parked" : "finished";
   if (a.status === "working") return lastActive(a) != null && now() - lastActive(a) > STUCK_MS ? "stalled" : "running";
   return "idle";
 }
@@ -161,7 +177,9 @@ function spark(act, w = 120, h = 20) {
 function matches(a) {
   if (filt.project && a.cwd !== filt.project) return false;
   if (!filt.q) return true;
-  const hay = [a.title, a.name, a.project, a.cwd, a.last_message, a.last_prompt, a.model,
+  const hay = [a.title, a.name, a.project, a.cwd, a.last_message, a.last_prompt, a.model, providerName(a.provider),
+    ...approvalsOf(a).map((r) => [r.tool, r.desc, r.summary, r.cwd, r.detail].join(" ")),
+    ...(a.workspace?.changed || []),
     ...(a.timeline || []).map((x) => `${x.tool} ${x.summary} ${x.desc}`),
     ...(a.subagents || []).flatMap((s) => [s.name, s.description, ...(s.recent_actions || []).map((x) => `${x.tool} ${x.summary} ${x.desc}`)])].join(" ").toLowerCase();
   return hay.includes(filt.q);
@@ -274,26 +292,25 @@ function sessionsTable(list, mode) {
 }
 
 function openButton(a, cls = "btn sm", label = "Open") {
-  // aria-disabled, not disabled: a disabled button gets no hover events, so its tooltip never shows.
+  if (a.provider === "codex") return `<span class="muted">Use Codex</span>`;
+  // aria-disabled preserves the tooltip for terminal sessions.
   if (a.entrypoint === "cli") return `<button class="${cls}" aria-disabled="true" data-terminal data-tip="Terminal session. Switch to its terminal.">Terminal</button>`;
   return `<button class="${cls}" data-open="${esc(a.session_id)}" data-tip="Bring the VS Code window forward and show this session.">${label}</button>`;
 }
 
-function approvalButtons(a, cls = "btn sm") {
-  const id = esc(a.approval.request_id);
-  return `<button class="${cls} ok" data-approve="${id}" data-behavior="allow" data-tip="Let this tool call run.">Approve</button><button class="${cls} no" data-approve="${id}" data-behavior="deny" data-tip="Block this tool call. The session hears that you said no.">Deny</button>`;
+function approvalButtons(r) {
+  if (!readyForReview(r)) return "";
+  const attrs = `data-approve="${esc(r.request_id)}" data-revision="${esc(r.revision)}"`;
+  const disabled = stale() || submitting.has(r.request_id) ? " disabled" : "";
+  return `<button class="btn ok" ${attrs} data-behavior="allow"${disabled}>Approve</button><button class="btn no" ${attrs} data-behavior="deny"${disabled}>Deny</button><button class="btn" data-deny-with-note="${esc(r.request_id)}" data-revision="${esc(r.revision)}"${disabled}>Deny with instructions</button>`;
 }
-// The row shows the command that runs, on one line. Its tooltip holds the whole text.
-function approvalCell(a) {
-  const r = a.approval;
-  const cmd = r.detail || r.summary || "";
-  const tool = r.tool ? `<span class="tool">${esc(r.tool)}</span>` : "";
-  const desc = r.desc ? `<div class="cell-sub" data-tip="${esc(r.desc)}">${esc(r.desc)}</div>` : "";
-  return `<div class="act" data-tip="${esc(cmd)}">${tool}<span class="sum">${esc(cmd.replace(/\s+/g, " "))}</span></div>${desc}`;
+function approvalCell(r) {
+  const cmd = String(r.detail || r.summary || "See native prompt");
+  return `<div class="queue-command"><span class="tool">${esc(r.tool)}</span><code data-tip="${esc(cmd)}">${esc(cmd.replace(/\s+/g, " "))}</code></div>`;
 }
-function rowActions(a) {
-  if (a.approval) return approvalButtons(a);
-  if (a.reply_ready && !a.reply_pending) return `<button class="btn sm" data-reply-open="${esc(a.session_id)}" data-tip="Write a reply. The session wakes up and reads it.">Reply</button>${openButton(a)}`;
+function rowActions(a, r) {
+  if (r) return `<button class="btn sm" data-review="${esc(r.request_id)}" data-sid="${esc(a.session_id)}" data-revision="${esc(r.revision || "")}">Review</button>`;
+  if (a.reply_ready && !a.reply_pending && !stale()) return `<button class="btn sm" data-reply-open="${esc(a.session_id)}" data-tip="Write a reply. The session wakes up and reads it.">Reply</button>${openButton(a)}`;
   return openButton(a);
 }
 // The first two lines of a diff name the file. After them, the first character marks the line.
@@ -304,42 +321,56 @@ function diffHtml(diff) {
     .map((l, i) => `<span class="${cls(l, i)}">${esc(l)}</span>`)
     .join("")}</pre>`;
 }
+function similarEntries(request) {
+  if (!request.rule_key) return [];
+  return approvalEntries(agents()).filter(({ request: candidate }) =>
+    candidate.rule_key === request.rule_key && (candidate.provider || "claude") === (request.provider || "claude") && readyForReview(candidate));
+}
 function similarButton(r) {
-  if (!r.similar) return "";
-  const n = r.similar + 1;
-  const asking = confirmSimilar && confirmSimilar.rid === r.request_id && confirmSimilar.until > Date.now();
-  const tip = asking ? `Click again to approve all ${n} calls.` : `Approve this call and the ${r.similar} other waiting calls with the key ${r.rule_key}, in any session. A key names only the start of a command, so read the other calls first.`;
-  return `<button class="btn ok${asking ? " on" : ""}" data-approve-similar="${esc(r.request_id)}" data-tip="${esc(tip)}">${asking ? `Confirm: approve all ${esc(n)}` : `Approve all ${esc(n)}`}</button>`;
+  const n = similarEntries(r).length;
+  if (n < 2 || !readyForReview(r)) return "";
+  return `<button class="btn" data-approve-similar="${esc(r.request_id)}" data-revision="${esc(r.revision)}"${stale() || submitting.size ? " disabled" : ""}>Review ${n} similar</button>`;
 }
 function alwaysAllowButton(r) {
-  // A key that grants too much, such as Bash(sudo apt), never becomes a rule, so it gets no button.
-  if (!r.rule_ok) return "";
-  const tip = `Add the rule ${r.rule_key}. While rules are on, matching calls run at once, even while AgentForeman is closed. This call still waits for your answer.`;
-  return `<button class="btn" data-always-allow="${esc(r.rule_key)}" data-rid="${esc(r.request_id)}" data-tip="${esc(tip)}">Always allow ${esc(r.rule_key)}</button>`;
+  if (!r.rule_ok || !readyForReview(r) || r.provider === "codex") return "";
+  return `<button class="btn" data-always-allow="${esc(r.rule_key)}" data-rid="${esc(r.request_id)}" data-revision="${esc(r.revision)}"${stale() ? " disabled" : ""}>Create rule</button>`;
+}
+function requestBody(a, r) {
+  const sub = (a.subagents || []).find((s) => s.agent_id === r.agent_id);
+  const who = sub ? subTitle(sub) : r.agent_id || nameOf(a);
+  return `<div class="ap-who"><strong>${esc(who)}</strong> · ${esc(providerName(r.provider || a.provider))}</div>
+    <div class="ap-meta"><span>${esc(r.cwd || a.cwd || "Workspace unavailable")}</span><span>Request ${esc(r.request_id)}</span></div>
+    ${r.detail ? `<pre class="ap-cmd">${esc(r.detail)}</pre>` : ""}
+    ${r.detail_cut ? '<div class="ap-cut">The tool input is incomplete.</div>' : ""}
+    ${r.diff ? diffHtml(r.diff) : ""}${r.diff_note ? `<div class="ap-cut">${esc(r.diff_note)}</div>` : ""}`;
+}
+function denialForm(r) {
+  if (!denialDraft || denialDraft.rid !== r.request_id || denialDraft.revision !== r.revision) return "";
+  return `<form class="feedback-form" data-denial-form="${esc(r.request_id)}" data-revision="${esc(r.revision)}">
+    <label for="denial-note">Instructions for the agent</label><textarea id="denial-note" data-denial-note maxlength="500" rows="3" required>${esc(denialDraft.text)}</textarea>
+    <div class="ap-actions"><button class="btn no" type="submit"${stale() || submitting.has(r.request_id) ? " disabled" : ""}>Deny and send</button><button class="btn" type="button" data-cancel-denial>Cancel</button><span class="muted">500 characters max</span></div></form>`;
 }
 function approvalCard(a) {
-  const r = a.approval;
+  const approvals = approvalsOf(a);
+  const r = approvals.find((request) => request.request_id === drawer.rid) || approvals[0];
   if (!r) return "";
-  const sub = r.agent_id && (a.subagents || []).find((s) => s.agent_id === r.agent_id);
-  const more = a.approvals_waiting > 1 ? ` · ${esc(a.approvals_waiting)} waiting` : "";
-  const hint =
-    allowHint && allowHint.rid === r.request_id && !(S.rules && S.rules.enabled)
-      ? `<div class="ap-hint">Added ${esc(allowHint.rule)}. Rules are off, so it allows nothing yet. Turn them on in <a href="#rules">Rules</a>.</div>`
-      : "";
-  return `<div class="approval"><div class="ap-h"><span class="badge b-approval" data-tip="A permission prompt waits for an answer.">Approval needed</span><span class="tool">${esc(r.tool)}</span><span class="ap-desc">${esc(r.desc || r.summary)}</span><span class="muted" data-tip="${esc(stamp(r.created_ms))}">${since(r.created_ms)}${more}</span></div>
-    ${sub ? `<div class="muted ap-who">Asked by the subagent ${esc(subTitle(sub))}</div>` : ""}${r.detail ? `<pre class="ap-cmd">${esc(r.detail)}</pre>` : ""}
-    ${r.detail_cut ? `<div class="muted ap-cut">The hook stored only the first 4000 characters. The command that runs is longer.</div>` : ""}
-    ${r.diff ? diffHtml(r.diff) : ""}${r.diff_note ? `<div class="muted ap-cut">${esc(r.diff_note)}</div>` : ""}
-    <div class="ap-actions">${approvalButtons(a, "btn")}${similarButton(r)}${alwaysAllowButton(r)}<span class="muted">You can also answer in ${a.entrypoint === "cli" ? "the terminal" : "VS Code"}. The first answer wins.</span></div>${hint}</div>`;
+  const choices = approvals.length > 1 ? `<div class="request-tabs" aria-label="Waiting requests">${approvals.map((request) => `<button class="btn sm" data-pick-request="${esc(request.request_id)}" aria-pressed="${r === request}">${esc(request.tool)} · ${esc(request.request_id)}</button>`).join("")}</div>` : "";
+  const hint = allowHint && allowHint.rid === r.request_id ? `<div class="ap-hint">${esc(allowHint.text)}</div>` : "";
+  const fallback = readyForReview(r) ? "" : `<div class="ap-hint">Review the full request in ${esc(providerName(r.provider || a.provider))}.${r.provider === "codex" || a.provider === "codex" ? "" : ` ${openButton(a)} ${remoteLink(a)}`}</div>`;
+  return `${choices}<section class="approval" aria-label="Permission request">
+    <div class="ap-h"><span class="badge b-approval">Approval needed</span><span class="tool">${esc(r.tool)}</span><span class="ap-desc">${esc(r.desc || r.summary)}</span><span class="muted" data-tip="${esc(stamp(r.created_ms))}">${since(r.created_ms)}</span></div>
+    ${requestBody(a, r)}${fallback}<div class="ap-actions">${approvalButtons(r)}${similarButton(r)}${alwaysAllowButton(r)}</div>${denialForm(r)}${hint}</section>`;
 }
 const remoteLink = (a, label = "Open in Claude app") =>
   a.remote_url ? `<a class="btn" href="${esc(a.remote_url)}" target="_blank" rel="noopener" data-tip="Open this session's Remote Control page on claude.ai. You can reply and approve there as yourself.">${label}</a>` : "";
 function replyBox(a) {
-  if (a.reply_pending) return `<div class="reply sent"><span class="badge b-running" data-tip="The reply waits in the control folder.">Sent</span><span>The session picks up your reply within 2 seconds.</span></div>`;
-  if (a.reply_ready) {
+  if (a.reply_pending) return `<div class="reply sent"><span class="badge b-running">Submitted</span><span>Waiting for the reply hook.</span></div>`;
+  if (a.reply_ready && !stale()) {
     const sid = esc(a.session_id);
-    return `<div class="reply"><textarea data-reply="${sid}" rows="3" placeholder="Reply to ${esc(nameOf(a))}" aria-label="Reply">${esc(drafts[a.session_id] || "")}</textarea>
-      <div class="reply-a"><span class="muted">Cmd+Enter sends. The session wakes up and reads your reply.</span><button class="btn primary" data-send="${sid}" data-tip="Send this reply to the session.">Send reply</button></div></div>`;
+    const draft = replyDrafts.get(a.session_id);
+    const text = draft?.replyId === (a.reply_id || "") ? draft?.text : "";
+    return `<div class="reply"><textarea data-reply="${sid}" data-reply-id="${esc(a.reply_id || "")}" rows="3" placeholder="Reply to ${esc(nameOf(a))}" aria-label="Reply">${esc(text || "")}</textarea>
+      <div class="reply-a"><span class="muted">Cmd+Enter sends this reply to the waiting turn.</span><button class="btn primary" data-send="${sid}">Send reply</button></div></div>`;
   }
   if (stateOf(a) !== "input") return "";
   const why = a.controls
@@ -349,13 +380,13 @@ function replyBox(a) {
 }
 function stopButton(a, s, cls = "btn") {
   const can = s.backend === "tmux" ? subState(s) === "tm-working" : s.kind !== "teammate" && ["running", "stalled"].includes(subState(s));
-  if (!can) return "";
+  if (!can || a.provider === "codex" || stale()) return "";
   if (!a.controls) return `<button class="${cls} danger" aria-disabled="true" data-tip="Stop needs the controls. Run agentforeman install.">Stop</button>`;
   const asking = confirmStop && confirmStop.aid === s.agent_id && confirmStop.until > Date.now();
   return `<button class="${cls} danger${asking ? " on" : ""}" data-stop="${esc(s.agent_id)}" data-sid="${esc(a.session_id)}" data-tip="${asking ? "Click again to stop it." : "Stop this subagent at its next tool call. A command that already runs keeps running until it ends."}">${asking ? "Confirm stop" : "Stop"}</button>`;
 }
 function stopSessionButton(a) {
-  if (!a.busy) return "";
+  if (!a.busy || stale()) return "";
   if (a.stop_requested) return `<button class="btn danger" aria-disabled="true" data-tip="You stopped it. The session ends its turn at its next tool call.">Stopping</button>`;
   if (!a.controls) return `<button class="btn danger" aria-disabled="true" data-tip="Stop needs the controls. Run agentforeman install.">Stop session</button>`;
   const asking = confirmStop && confirmStop.aid === `session:${a.session_id}` && confirmStop.until > Date.now();
@@ -382,22 +413,24 @@ function steerBox(id, label, note, live) {
 }
 
 const byWait = (x, y) => (x.since_ms ?? Infinity) - (y.since_ms ?? Infinity);
-
-function attentionPanel(list) {
-  const need = list.filter(needsYou).sort(byWait);
-  if (!need.length) return "";
-  const rows = need
-    .map((a) => `<tr data-sid="${esc(a.session_id)}">
-      <td>${badge(stateOf(a))}</td><td>${sessionCell(a)}</td>
-      <td class="num" data-tip="${esc(stamp(a.since_ms))}">${since(a.since_ms)}</td>
-      <td>${a.approval ? approvalCell(a) : a.status_guess && a.current_action ? actHtml(a.current_action) : msgCell(a.last_message)}</td>
-      <td class="num"><div class="row-actions">${rowActions(a)}</div></td></tr>`)
-    .join("");
-  return `<section class="panel attn"><div class="panel-h"><h2>Needs attention</h2><span class="count">${need.length} · oldest first</span></div>
-    <table class="grid"><colgroup><col style="width:160px"><col style="width:250px"><col style="width:80px"><col><col style="width:176px"></colgroup>
-    <thead><tr>${hth("Status", "Triage state.")}${hth("Session", "Session title, with its short name and project below.")}${hth("Waiting", "Time since the session started to wait for you.", "num")}${hth("Last message or pending call", "The end of the last reply, or the tool call that waits for approval.")}${hth("Action", "Approve or deny a waiting tool call, reply, or open the session.", "num")}</tr></thead><tbody>${rows}</tbody></table></section>`;
+function queue(list) {
+  return list.filter(needsYou).flatMap((agent) => {
+    const requests = approvalsOf(agent);
+    return requests.length ? requests.map((request) => ({ agent, request, since_ms: request.created_ms })) : [{ agent, since_ms: agent.since_ms }];
+  }).sort(byWait);
 }
-
+function attentionPanel(list) {
+  const need = queue(list);
+  const sessions = new Set(need.map(({ agent }) => agent.session_id)).size;
+  const rows = need.map(({ agent: a, request: r, since_ms }) => `<tr data-sid="${esc(a.session_id)}"${r ? ` data-request-row="${esc(r.request_id)}" data-revision="${esc(r.revision || "")}"` : ""}>
+      <td>${badge(stateOf(a))}</td><td>${sessionCell(a)}${r ? `<div class="cell-sub">${esc(providerName(r.provider || a.provider))}</div>` : ""}</td>
+      <td class="num queue-age" data-tip="${esc(stamp(since_ms))}">${since(since_ms)}</td>
+      <td class="queue-context">${r ? approvalCell(r) : a.waiting_for ? msgCell(`Waiting for ${String(a.waiting_for).replace(/_/g, " ")}. ${a.last_message || ""}`) : msgCell(a.last_message || (stateOf(a) === "approval" ? "Review in the agent’s own permission dialog." : "The provider is waiting for a reply."))}</td>
+      <td class="num queue-actions"><div class="row-actions">${rowActions(a, r)}</div></td></tr>`).join("");
+  return `<section class="panel attn" aria-labelledby="queue-title"><div class="panel-h"><h2 id="queue-title" tabindex="-1">Needs attention</h2><span class="count">${need.length} decisions · ${sessions} sessions</span></div>
+    ${need.length ? `<table class="grid"><colgroup><col class="queue-col-status"><col class="queue-col-session"><col class="queue-col-age"><col><col class="queue-col-action"></colgroup>
+    <thead><tr><th>Status</th><th>Session</th><th class="num">Waiting</th><th>Request</th><th class="num">Action</th></tr></thead><tbody>${rows}</tbody></table>` : `<div class="empty">${stale() ? "Check the connection for new requests." : chipsActive() ? "No requests match the filters." : "No requests need a decision."}</div>`}</section>`;
+}
 // Every tool call from sessions and their subagents, newest first.
 function events(list) {
   const out = [];
@@ -447,16 +480,14 @@ function chips() {
   const c = [];
   if (filt.q) c.push(`<span class="chip">Search: ${esc(filt.q)} <button data-clear="q" aria-label="Clear search">×</button></span>`);
   if (filt.project) c.push(`<span class="chip">Project: ${esc(filt.project.split("/").pop())} <button data-clear="project" aria-label="Clear project">×</button></span>`);
-  return `<div class="chips">${c.join("")}<button class="btn sm" data-clear>Clear all</button><span class="muted">Tables show filtered rows. Tiles count everything.</span></div>`;
+  return `<div class="chips">${c.join("")}<button class="btn sm" data-clear>Clear all</button><span class="muted">Counts and lists use these filters.</span></div>`;
 }
 
-function kpis() {
-  const all = S.agents;
-  const need = all.filter(needsYou).sort(byWait);
+function kpis(all) {
+  const need = queue(all);
   const running = all.filter((a) => ["running", "stalled"].includes(stateOf(a)));
   const stalled = all.filter((a) => stateOf(a) === "stalled").length;
-  const idle = all.filter((a) => stateOf(a) === "idle").length;
-  const parked = all.filter((a) => stateOf(a) === "parked").length;
+  const idle = all.filter((a) => ["idle", "parked", "finished"].includes(stateOf(a))).length;
   const allSubs = all.flatMap((a) => a.subagents || []);
   const subRun = allSubs.filter(isWorking).length;
   const subStalled = allSubs.filter((s) => subState(s) === "stalled").length;
@@ -469,18 +500,18 @@ function kpis() {
   const tile = (k, v, s, tip, route_, filter, cls = "") =>
     `<button class="kpi ${cls}" data-go="${route_}" data-filter="${filter}" data-tip="${esc(tip)}"><span class="k">${k}</span><span class="v">${esc(v)}</span><span class="s">${s}</span></button>`;
   return `<section class="kpis">
-    ${tile("Needs attention", need.length, need.length ? `Oldest ${since(need[0].since_ms)}` : "Queue clear", "Sessions waiting for your reply or approval. Click to list them.", "sessions", "attention", need.length ? "attn" : "")}
+    ${tile("Needs attention", need.length, need.length ? `${all.filter(needsYou).length} sessions · oldest ${since(need[0].since_ms)}` : "Queue clear", "Confirmed requests in the filtered sessions. Click to list sessions.", "sessions", "attention", need.length ? "attn" : "")}
     ${tile("Running", running.length, runNote, `Sessions Claude Code marks busy. ${stalled} stalled sessions, ${subRun} subagents and teammates working, ${subStalled} subagents with no file change in 30+ min. Click to list the sessions.`, "sessions", "running", subStalled ? "warn" : "")}
-    ${tile("Idle", idle + parked, parked ? `${parked} parked over 6h` : "-", "Sessions with nothing pending. Click to list them.", "sessions", "idle")}
+    ${tile("Idle", idle, `${all.filter((a) => stateOf(a) === "finished").length} finished`, "Idle and finished sessions. Click to list them.", "sessions", "idle")}
     ${tile("Tool calls · 30m", calls, `${spark(agg, 140, 18)}`, `${calls} calls in 30 min: ${own} by sessions, ${calls - own} by subagents. Click for the event log.`, "activity", "all")}
-    ${tile("Live sessions", all.length, `${vs} VS Code · ${all.length - vs} terminal`, "Claude Code processes alive on this Mac. Click to list them.", "sessions", "all")}
+    ${tile("Live sessions", all.length, `${vs} VS Code · ${all.filter((a) => a.provider === "codex").length} Codex`, "Claude Code processes alive on this Mac. Click to list them.", "sessions", "all")}
   </section>`;
 }
 
 // Files that two or more live sessions edited in the last 30 minutes, with every session.
-function sharedPanel() {
+function sharedPanel(list) {
   const byPath = new Map();
-  for (const a of S.agents) {
+  for (const a of list) {
     for (const f of a.shared_files || []) {
       if (!byPath.has(f.path)) byPath.set(f.path, new Map());
       const who = byPath.get(f.path);
@@ -499,22 +530,59 @@ function sharedPanel() {
     <table class="grid"><colgroup><col><col style="width:40%"></colgroup><thead><tr>${hth("File", "A file that two or more live sessions edited in the last 30 minutes.")}${hth("Sessions", "Every live session that edited it, with its subagents.")}</tr></thead><tbody>${rows}</tbody></table></section>`;
 }
 
+const CHANGE_LABELS = { edit: "Confirmed edit", failure: "Tool error", failed: "Tool error", subagent: "Subagent finished", result: "Tool result", pending_edit: "Edit pending", report: "Agent report" };
+const CURRENT_STATUS = { submitted: "Submitted", ack: "Hook acknowledged", acknowledged: "Hook acknowledged", delivered: "Hook acknowledged", executed: "Tool returned", succeeded: "Tool succeeded", failed: "Tool failed", expired: "Expired", outside: "Answered in the native client", closed: "Prompt closed", superseded: "Replaced by a newer action", changed: "Request changed", already_answered: "Already answered", native_review: "Review in the native client", missing: "Request unavailable", unknown: "Outcome unknown" };
+function statusLabel(status) {
+  return Object.hasOwn(CURRENT_STATUS, status) ? CURRENT_STATUS[status] : String(status || "Unknown").replace(/_/g, " ");
+}
+function historyPanel(list) {
+  const ids = new Set(list.map((a) => a.session_id));
+  const records = (S.history || []).filter((r) => !chipsActive() || ids.has(r.session_id)).slice(0, 15);
+  return `<section class="panel"><div class="panel-h"><h2>Decision history</h2><span class="count">Latest ${records.length}</span></div>${records.length ? `<ul class="record-list">${records.map((r) => {
+    const agent = list.find((a) => a.session_id === r.session_id);
+    const label = agent ? nameOf(agent) : r.session_id || "Session unavailable";
+    return `<li><time>${clock(r.at_ms)}</time><div><strong>${esc(statusLabel(r.status))}</strong><div class="muted">${esc(label)} · ${esc(providerName(r.provider))}${r.tool ? ` · ${esc(r.tool)}` : ""}${r.behavior ? ` · ${r.behavior === "allow" ? "Approve" : r.behavior === "deny" ? "Deny" : esc(r.behavior)}` : ""}</div></div>${agent ? `<button class="btn sm" data-view-change="${esc(agent.session_id)}">View session</button>` : ""}</li>`;
+  }).join("")}</ul>` : '<div class="empty">No recent decisions recorded.</div>'}</section>`;
+}
+function catchUpPanel(list) {
+  const changes = list.flatMap((a) => (a.changes || []).map((c) => ({ ...c, agent: a })))
+    .filter((c) => c.at_ms > acknowledgedThrough).sort((a, b) => b.at_ms - a.at_ms);
+  const count = changes.length > 12 ? `Latest 12 of ${changes.length}` : `${changes.length} updates`;
+  return `<section class="panel catch-up"><div class="panel-h"><h2>While you were away</h2><span class="count">${count}</span><div class="tools"><button class="btn sm" data-mark-read${changes.length && !stale() ? "" : " disabled"}>Mark read</button></div></div>
+    ${changes.length ? `<ul class="record-list">${changes.slice(0, 12).map((c) => `<li><time data-tip="${esc(stamp(c.at_ms))}">${since(c.at_ms)}</time><div><strong>${esc(c.label)}</strong><div class="muted">${esc(nameOf(c.agent))} · ${esc(Object.hasOwn(CHANGE_LABELS, c.kind) ? CHANGE_LABELS[c.kind] : c.kind || "Session event")}</div></div><button class="btn sm" data-view-change="${esc(c.agent.session_id)}">View session</button></li>`).join("")}</ul>` : '<div class="empty">No unread changes in these sessions.</div>'}
+    ${list.some((a) => a.partial) ? '<div class="note">Some transcripts only cover recent activity.</div>' : ""}</section>`;
+}
+function sourceStatus() {
+  const sources = S.sources || {};
+  const entries = [["claude", "Claude Code"], ["codex", "Codex history"], ["codex_hooks", "Codex hooks"]];
+  if (!entries.some(([key]) => sources[key]) && !stale()) return "";
+  const states = { ok: "Connected", missing: "Unavailable", disabled: "Off", partial: "Partial data", error: "Read failed", stale: "Stale" };
+  return `<section class="panel source-panel" aria-labelledby="sources-title"><div class="panel-h"><h2 id="sources-title">Sources</h2>${stale() ? '<span class="badge b-error">Data is stale</span>' : ""}</div><ul class="source-list">${entries.filter(([key]) => sources[key]).map(([key, label]) => {
+    const source = sources[key];
+    const state = Object.hasOwn(states, source.status) ? states[source.status] : source.status;
+    const last = source.last_ok_ms ? `Last successful read ${stamp(source.last_ok_ms)}.` : "";
+    return `<li><strong>${label}</strong><span class="source-state">${esc(state)}</span><span class="muted">${esc(source.detail || "")}${last ? ` ${esc(last)}` : ""}</span></li>`;
+  }).join("")}</ul></section>`;
+}
 function viewOverview(list) {
   const others = list.filter((a) => !needsYou(a));
-  return `<p class="lede">See every Claude Code session on this Mac, and approve, steer, or stop each one from this page.</p>
-    ${kpis()}${chips()}${attentionPanel(list)}${sharedPanel()}
+  const finished = others.filter((a) => stateOf(a) === "finished");
+  const inProgress = others.filter((a) => stateOf(a) !== "finished");
+  return `<p class="lede">Review decisions and see what your agents changed in their existing sessions.</p>
+    ${kpis(list)}${chips()}${attentionPanel(list)}${sharedPanel(list)}
+    <div class="split">${catchUpPanel(list)}${historyPanel(list)}</div>
+    ${finished.length ? `<section class="panel"><div class="panel-h"><h2>Finished</h2><span class="count">${finished.length} sessions</span></div>${sessionsTable(finished, "overview")}</section>` : ""}
     <div class="split">
-      <section class="panel"><div class="panel-h"><h2>Other sessions</h2><span class="count">${others.length} · running first</span><div class="tools"><a class="btn sm" href="#sessions" data-go="sessions" data-filter="all" data-tip="List every session.">View all</a></div></div>${sessionsTable(others, "overview")}</section>
-      <section class="panel"><div class="panel-h"><h2>Live activity</h2><span class="count">sessions and subagents</span><div class="tools"><a class="btn sm" href="#activity" data-tip="Open the full event log.">View log</a></div></div>${feed(list, 30)}</section>
-    </div>`;
+      <section class="panel"><div class="panel-h"><h2>Other sessions</h2><span class="count">${inProgress.length}</span><div class="tools"><a class="btn sm" href="#sessions" data-go="sessions" data-filter="all">View all</a></div></div>${sessionsTable(inProgress, "overview")}</section>
+      <section class="panel"><div class="panel-h"><h2>Live activity</h2><div class="tools"><a class="btn sm" href="#activity">View log</a></div></div>${feed(list, 30)}</section>
+    </div>${sourceStatus()}`;
 }
-
 function viewSessions(list) {
   const shown = list.filter((a) => {
     const k = stateOf(a);
     if (filt.status === "attention") return needsYou(a);
     if (filt.status === "running") return k === "running" || k === "stalled";
-    if (filt.status === "idle") return k === "idle" || k === "parked";
+    if (filt.status === "idle") return ["idle", "parked", "finished"].includes(k);
     return true;
   });
   const seg = [["all", "All"], ["attention", "Needs attention"], ["running", "Running"], ["idle", "Idle"]]
@@ -634,7 +702,7 @@ const NO_RULES = { enabled: false, items: [], suggestions: [], recent: [] };
 const GUARD = {
   off: ["Off", "Sessions edit any file without a word from AgentForeman."],
   warn: ["Warn", "Before a session edits a file that another live session edited in the last 30 minutes, it reads which session that was."],
-  block: ["Block", "Before such an edit, Claude Code asks you, and the dialog names the other session."],
+  block: ["Ask", "Claude Code asks you before such an edit and shows the other session in the dialog."],
 };
 
 function viewRules() {
@@ -676,31 +744,42 @@ const CODEX = {
   inProgress: ["In progress", "b-running", "The last turn still runs."],
 };
 function viewCodex() {
-  let t = (S && S.codex) || [];
-  t = t.filter((x) => (!filt.project || x.cwd === filt.project) && (!filt.q || `${x.title} ${x.cwd} ${x.nickname}`.toLowerCase().includes(filt.q)));
-  if (!t.length) return `${chips()}<section class="panel"><div class="panel-h"><h2>Codex threads</h2></div><div class="empty">No Codex threads changed in 48h.</div></section>`;
-  const ids = new Set(t.map((x) => x.thread_id));
-  const kids = new Map();
-  const top = [];
-  for (const x of t) {
-    if (x.parent_thread_id && ids.has(x.parent_thread_id)) {
-      if (!kids.has(x.parent_thread_id)) kids.set(x.parent_thread_id, []);
-      kids.get(x.parent_thread_id).push(x);
-    } else top.push(x);
+  const history = S.codex || [];
+  const t = history.filter((x) => (!filt.project || x.cwd === filt.project) && (!filt.q || `${x.title} ${x.cwd} ${x.nickname}`.toLowerCase().includes(filt.q)));
+  const source = S.sources?.codex;
+  const live = agents().filter((a) => a.provider === "codex");
+  const header = `${chips()}${live.length ? attentionPanel(live) : ""}`;
+  const info = `<p class="note">History shows recent local threads. Live approvals need the optional Codex hook.</p>`;
+  if (!t.length) {
+    const reason = source && source.status !== "ok" ? source.detail || "Codex history is unavailable." : chipsActive() ? "No Codex threads match the filters." : "No Codex threads changed in 48h.";
+    return `${header}<section class="panel"><div class="panel-h"><h2>Codex threads</h2></div>${info}<div class="empty">${esc(reason)}</div></section>${sourceStatus()}`;
   }
-  const row = (x, child) => {
-    const st = Object.hasOwn(CODEX, x.status) ? CODEX[x.status] : null;
-    const b = st ? `<span class="badge ${st[1]}" data-tip="${st[2]}">${st[0]}</span>` : `<span class="muted" data-tip="No turn record for this thread.">-</span>`;
-    const name = child ? `<span class="tree">└</span>${esc(x.nickname || "Subagent")}` : esc(x.title || "Untitled");
-    const sub = child ? "Codex subagent" : x.source === "subagent" ? "Codex subagent" : esc((x.cwd || "").split("/").pop());
-    return `<tr class="${child ? "child" : ""}"><td>${b}</td><td><div${child ? ' style="padding-left:18px"' : ""}><div class="cell-main" data-tip="${esc(x.title)}">${name}</div><div class="cell-sub" data-tip="${esc(x.cwd)}">${sub}</div></div></td><td>${esc(x.model || "-")}</td><td class="num" data-tip="${esc(stamp(x.updated_ms))}">${since(x.updated_ms)}</td></tr>`;
+  const ids = new Set(t.map((item) => item.thread_id));
+  const children = new Map();
+  const roots = [];
+  for (const item of t) {
+    if (item.parent_thread_id && ids.has(item.parent_thread_id)) {
+      const siblings = children.get(item.parent_thread_id) || [];
+      siblings.push(item);
+      children.set(item.parent_thread_id, siblings);
+    } else roots.push(item);
+  }
+  const visited = new Set();
+  const renderRow = (item, depth = 0) => {
+    if (visited.has(item.thread_id)) return "";
+    visited.add(item.thread_id);
+    const status = Object.hasOwn(CODEX, item.status) ? CODEX[item.status] : null;
+    const badge = status ? `<span class="badge ${status[1]}" data-tip="${status[2]}">${status[0]}</span>` : '<span class="muted" data-tip="Turn outcome unavailable.">-</span>';
+    const name = item.nickname || item.title || (depth ? "Subagent" : "Untitled");
+    const project = item.source === "subagent" || depth ? "Codex subagent" : (item.cwd || "").split("/").pop();
+    return `<tr class="${depth ? "child" : ""}" data-depth="${depth}"><td>${badge}</td><td><div style="padding-left:${18 * Math.min(depth, 8)}px"><div class="cell-main" data-tip="${esc(item.title)}">${depth ? '<span class="tree">└</span>' : ""}${esc(name)}</div><div class="cell-sub" data-tip="${esc(item.cwd)}">${esc(project)}</div></div></td><td>${esc(item.model || "-")}</td><td class="num" data-tip="${esc(stamp(item.updated_ms))}">${since(item.updated_ms)}</td></tr>` +
+      (children.get(item.thread_id) || []).map((child) => renderRow(child, depth + 1)).join("");
   };
-  const rows = top.map((x) => row(x, false) + (kids.get(x.thread_id) || []).map((k) => row(k, true)).join("")).join("");
-  return `${chips()}<section class="panel"><div class="panel-h"><h2>Codex threads</h2><span class="count">${t.length} · last 48h</span></div>
+  const rows = roots.map((item) => renderRow(item)).join("") + t.map((item) => renderRow(item)).join("");
+  return `${header}<section class="panel codex-history"><div class="panel-h"><h2>Codex threads</h2><span class="count">${t.length} · up to 20 from the last 48h</span></div>${info}
     <table class="grid"><colgroup><col style="width:130px"><col><col style="width:140px"><col style="width:100px"></colgroup>
-    <thead><tr>${hth("Last turn", "Status of the thread's newest turn.")}${hth("Thread", "Thread title, or the nickname of a Codex subagent.")}${hth("Model", "Model of the thread.")}${hth("Updated", "Time since the thread last changed.", "num")}</tr></thead><tbody>${rows}</tbody></table></section>`;
+    <thead><tr>${hth("Last turn", "Status of the thread’s newest turn.")}${hth("Thread", "Thread title or subagent’s nickname.")}${hth("Model", "Model of the thread.")}${hth("Updated", "Time since the thread last changed.", "num")}</tr></thead><tbody>${rows}</tbody></table></section>${sourceStatus()}`;
 }
-
 function timelineHtml(acts, emptyText) {
   return `<ul class="timeline">${acts
     .map((x) => {
@@ -744,6 +823,21 @@ function traceHtml(a) {
   return `<div class="trace"><div class="tr-axis"><div></div><div class="ticks">${ticks}</div><div></div></div>${rows}</div>`;
 }
 
+function usageDetails(a) {
+  const tokens = a.usage;
+  if (!tokens || !["input", "output", "cache_read", "cache_write"].some((key) => Number.isFinite(tokens[key]))) return "";
+  const rows = [["input", "Input"], ["output", "Output"], ["cache_read", "Cache read"], ["cache_write", "Cache write"]];
+  return `<section class="detail-section"><h4>Recorded token usage</h4><dl class="kv">${rows.map(([key, label]) => `<dt>${label}</dt><dd>${esc(Number.isFinite(tokens[key]) ? tokens[key].toLocaleString() : "Unavailable")}</dd>`).join("")}</dl>${a.partial ? '<p class="muted">These counts cover the transcript we could read.</p>' : ""}</section>`;
+}
+function workspaceDetails(a) {
+  const w = a.workspace;
+  if (!w) return "";
+  const pathList = (paths) => `<ul>${paths.map((path) => `<li><code>${esc(path)}</code></li>`).join("")}</ul>`;
+  return `<section class="detail-section"><h4>Working tree</h4><p class="muted">${esc(w.branch || "Detached HEAD")}${w.revision ? ` · ${esc(w.revision.slice(0, 12))}` : ""}</p>
+    ${(w.changed || []).length ? `<h5>Changed paths</h5>${pathList(w.changed)}<p class="muted">The working tree does not show which agent made each change.</p>` : ""}
+    ${(w.overlap || []).length ? `<h5>Potential merge overlap</h5>${pathList(w.overlap)}` : ""}
+    ${(w.checks || []).length ? `<h5>Revision checks</h5><ul>${w.checks.map((check) => `<li>${esc(check.name)} · ${esc(check.status)}${check.revision && w.revision !== check.revision ? " · different revision" : ""}</li>`).join("")}</ul>` : ""}</section>`;
+}
 function sessionDrawer(a) {
   const subs = a.subagents || [];
   const tabs = [["timeline", "Timeline"], ["trace", "Trace"], ["subagents", `Subagents (${subs.length})`], ["details", "Details"]]
@@ -758,12 +852,12 @@ function sessionDrawer(a) {
   } else if (drawerTab === "details") {
     body = `<dl class="kv"><dt>Folder</dt><dd>${esc(a.cwd)}</dd><dt>Session ID</dt><dd>${esc(a.session_id)}</dd><dt>Process</dt><dd>${esc(a.pid)}</dd>
       <dt>Host</dt><dd>${esc(host(a))}</dd><dt>Model</dt><dd>${esc(a.model || "-")}</dd><dt>Context</dt><dd>${esc(a.context_tokens ?? "-")} tokens</dd>
-      <dt>Started</dt><dd>${esc(stamp(a.started_ms))}</dd><dt>Transcript</dt><dd>${esc(a.transcript || "Not found")}</dd></dl>`;
+      <dt>Started</dt><dd>${esc(stamp(a.started_ms))}</dd><dt>Transcript</dt><dd>${esc(a.transcript || "Not found")}</dd></dl>${usageDetails(a)}${workspaceDetails(a)}`;
   } else {
     body = `${a.last_prompt ? `<div class="msg"><div class="msg-h">Latest request</div>${esc(a.last_prompt)}</div>` : ""}
-      ${a.last_message ? `<div class="msg"><div class="msg-h">Latest reply</div>${esc(a.last_message)}</div>` : ""}
-      ${replyBox(a)}
-      ${steerBox(a.session_id, nameOf(a), a.note, a.busy)}
+      ${a.last_message ? `<div class="msg"><div class="msg-h">${stateOf(a) === "finished" ? "Agent report" : "Latest reply"}</div>${esc(a.last_message)}</div>` : ""}
+      ${a.provider !== "codex" ? replyBox(a) : ""}
+      ${a.provider !== "codex" ? steerBox(a.session_id, nameOf(a), a.note, a.busy && !stale()) : ""}
       ${timelineHtml(a.timeline || [], "No tool calls in the transcript tail.")}`;
   }
   const run = subs.filter(isWorkingSub).length;
@@ -771,9 +865,10 @@ function sessionDrawer(a) {
       <div class="d-title">${badge(stateOf(a), run && stateOf(a) === "running" ? ` · ${run} subagents` : "")}<h3 data-tip="${esc(nameOf(a))}">${esc(nameOf(a))}</h3><button class="btn sm x" data-close aria-label="Close" data-tip="Close the panel (Esc).">Close</button></div>
       <div class="d-meta">${a.title ? `<span>${esc(a.name)}</span>` : ""}<span>${esc(a.project)}</span><span>${esc(host(a))}</span><span>${esc(modelName(a.model))}</span><span>${esc(ktok(a.context_tokens))} context</span><span>Since ${since(a.since_ms)}</span></div>
       ${a.repeating || sharedChip(a) ? `<div class="d-flags">${repeatChip(a.repeating)}${sharedChip(a)}</div>` : ""}
-      <div class="d-actions">${openButton(a, "btn primary", "Open in VS Code")}${remoteLink(a)}<button class="btn" data-copy="${esc(a.session_id)}" data-tip="${esc(a.session_id)}">Copy session ID</button>${stopSessionButton(a)}</div>
-      ${approvalCard(a)}
-    </div><div class="tabs">${tabs}</div><div class="d-body">${body}</div>`;
+      <div class="d-actions">${openButton(a, "btn primary", "Open in VS Code")}${remoteLink(a)}<button class="btn" data-copy="${esc(a.session_id)}" data-tip="${esc(a.session_id)}">Copy session ID</button>${a.provider !== "codex" ? stopSessionButton(a) : ""}</div>
+      ${a.waiting_for && !approvalsOf(a).length ? `<p class="d-wait">Waiting for ${esc(String(a.waiting_for).replace(/_/g, " "))}. Check the native session.</p>` : ""}
+      ${stale() ? staleBanner() : ""}
+    </div><div class="d-body"><div class="approval-area">${approvalCard(a)}</div><div class="tabs">${tabs}</div>${body}</div>`;
 }
 
 function subagentDrawer(a, s) {
@@ -794,12 +889,17 @@ function subagentDrawer(a, s) {
 
 const TITLES = { overview: "Overview", sessions: "Sessions", subagents: "Subagents", activity: "Activity", codex: "Codex", rules: "Rules" };
 
+function staleBanner() {
+  const when = connection.last_success_ms ? ` Last successful update ${stamp(connection.last_success_ms)}.` : "";
+  return `<div class="stale-banner" role="status">Session data is stale. Decisions are paused.${esc(when)}</div>`;
+}
 function render() {
   if (!S) return;
   const list = agents();
   $("#page-title").textContent = TITLES[route];
   document.querySelectorAll("#nav a").forEach((el) => el.classList.toggle("on", el.dataset.route === route));
-  const need = S.agents.filter(needsYou).length;
+  const need = queue(S.agents).length;
+  $("#sample-banner").hidden = !S.demo;
   const navS = $("#nav-sessions");
   navS.textContent = S.agents.length;
   navS.classList.toggle("attn", need > 0);
@@ -814,33 +914,30 @@ function render() {
   $("#nav-rules").dataset.tip = `Rules are ${rules.enabled ? "on" : "off"}. ${rules.items.length} rules.`;
   const ci = S.controls_installed;
   const pill = $("#ctl-state");
-  pill.textContent = ci ? (ci.current ? "Controls on" : "Controls outdated") : "Controls off";
-  pill.classList.toggle("on", Boolean(ci && ci.current));
-  pill.dataset.tip = ci
-    ? ci.current
-      ? `Approve, reply, and stop are on. Installed ${new Date(ci.installed_ms).toLocaleString()}.`
-      : "The hook changed since the install. Run agentforeman install again."
-    : "Run agentforeman install to approve, reply, and stop from here.";
+  pill.textContent = ci ? (ci.verified ? "Controls configured" : ci.current ? "Setup unverified" : "Controls outdated") : "Controls off";
+  pill.classList.toggle("on", Boolean(ci && ci.verified));
+  pill.dataset.tip = ci?.detail || (ci ? "Check the installed hooks with agentforeman doctor." : "Run agentforeman install to configure Claude Code controls.");
   const view = { overview: viewOverview, sessions: viewSessions, subagents: viewSubagents, activity: viewActivity, codex: viewCodex, rules: viewRules }[route];
   const scrolls = [...document.querySelectorAll("#content .feed")].map((f) => f.scrollTop);
   const focus = focusKey();
-  $("#content").innerHTML = view(list);
+  $("#content").innerHTML = (stale() ? staleBanner() : "") + view(list);
   document.querySelectorAll("#content .feed").forEach((f, i) => (f.scrollTop = scrolls[i] || 0));
   syncProjects();
   renderDrawer();
   restoreFocus(focus);
+  if (!$("#drawer").hidden && !$("#drawer").contains(document.activeElement)) focusDrawer();
   retip();
   document.title = need ? `(${need}) AgentForeman` : "AgentForeman";
 }
 
 // A rebuild replaces every element, so focus moves back to the element with the same data keys.
-const FOCUS_ATTRS = ["data-reply", "data-steer", "data-rule-input", "data-rules-enabled", "data-guard", "data-go", "data-filter", "data-sort", "data-status", "data-tab", "data-open", "data-terminal", "data-clear", "data-sub", "data-back", "data-copy", "data-close", "data-sid", "data-aid", "href"];
+const FOCUS_ATTRS = ["data-approve", "data-revision", "data-behavior", "data-review", "data-approve-similar", "data-confirm-batch", "data-cancel-batch", "data-batch-select", "data-deny-with-note", "data-denial-note", "data-cancel-denial", "data-pick-request", "data-rule-scope", "data-rule-expiry", "data-rule-observe", "data-always-allow", "data-rid", "data-save-rule", "data-cancel-rule", "data-rule-add-input", "data-rule-add", "data-rule-remove", "data-rule-id", "data-mark-read", "data-view-change", "data-reply", "data-reply-id", "data-reply-open", "data-steer", "data-send", "data-steer-send", "data-rule-input", "data-rules-enabled", "data-guard", "data-go", "data-filter", "data-sort", "data-status", "data-tab", "data-open", "data-terminal", "data-clear", "data-sub", "data-back", "data-copy", "data-close", "data-sid", "data-aid", "href"];
 function focusKey() {
   const el = document.activeElement;
   if (!el || !el.closest("#content, #drawer")) return null;
   const sel = FOCUS_ATTRS.filter((n) => el.hasAttribute(n)).map((n) => `[${n}="${CSS.escape(el.getAttribute(n))}"]`).join("");
   if (!sel) return null;
-  const caret = el.matches("textarea, input") ? [el.selectionStart, el.selectionEnd, el.scrollTop] : null;
+  const caret = typeof el.selectionStart === "number" ? [el.selectionStart, el.selectionEnd, el.scrollTop] : null;
   return { root: el.closest("#drawer") ? "#drawer" : "#content", sel: el.tagName.toLowerCase() + sel, caret };
 }
 function restoreFocus(k) {
@@ -856,25 +953,45 @@ function restoreFocus(k) {
 
 function renderDrawer() {
   const d = $("#drawer");
-  const a = drawer && S && S.agents.find((x) => x.session_id === drawer.sid);
+  const a = drawer && S.agents.find((x) => x.session_id === drawer.sid);
   const s = a && drawer.aid ? (a.subagents || []).find((x) => x.agent_id === drawer.aid) : null;
-  if (!a || (drawer.aid && !s)) {
-    d.hidden = true;
-    $("#scrim").hidden = true;
+  if (!batchReview && !ruleReview && (!a || (drawer.aid && !s))) {
+    if (!d.hidden) {
+      setDrawerVisible(false);
+      restoreReviewOpener();
+    }
     return;
   }
   const body = d.querySelector(".d-body");
   const top = body ? body.scrollTop : 0;
-  d.innerHTML = s ? subagentDrawer(a, s) : sessionDrawer(a);
-  d.hidden = false;
-  $("#scrim").hidden = false;
+  d.innerHTML = batchReview ? batchDrawer() : ruleReview ? ruleDrawer() : s ? subagentDrawer(a, s) : sessionDrawer(a);
+  setDrawerVisible(true);
   const nb = d.querySelector(".d-body");
   if (nb) nb.scrollTop = top;
 }
-
+function setDrawerVisible(visible) {
+  $("#drawer").hidden = !visible;
+  $("#scrim").hidden = !visible;
+  $(".shell").inert = visible;
+}
+function focusDrawer() {
+  const heading = $("#drawer h3");
+  if (heading) {
+    heading.id = "drawer-heading";
+    heading.tabIndex = -1;
+    heading.focus({ preventScroll: true });
+  }
+}
+function restoreReviewOpener() {
+  const prior = reviewOpener;
+  reviewOpener = null;
+  restoreFocus(prior);
+  if (document.activeElement === document.body) ($("#queue-title") || $("#search")).focus({ preventScroll: true });
+}
 function syncProjects() {
   const sel = $("#project-filter");
-  const cwds = [...new Set(S.agents.map((a) => a.cwd))].sort();
+  const available = [...S.agents, ...(S.codex || [])].map((a) => a.cwd).filter(Boolean);
+  const cwds = [...new Set([...available, ...(filt.project ? [filt.project] : [])])].sort();
   const key = cwds.join("|");
   if (sel.dataset.keys !== key) {
     sel.dataset.keys = key;
@@ -884,15 +1001,21 @@ function syncProjects() {
 }
 
 function notifyNew(st) {
-  const ids = new Set(st.agents.filter(needsYou).map((a) => a.session_id));
-  if (prevNeeds && localStorage.getItem("agentforeman-notify") === "on" && "Notification" in window && Notification.permission === "granted") {
-    st.agents
-      .filter((a) => ids.has(a.session_id) && !prevNeeds.has(a.session_id))
-      .forEach((a) => new Notification(`${nameOf(a)}: ${STATES[stateOf(a)].label}`, { body: a.last_message || a.project, tag: a.session_id }));
+  if (stale()) return;
+  const events = new Map();
+  for (const a of st.agents) {
+    for (const r of approvalsOf(a)) events.set(`permission:${r.provider || "claude"}:${r.request_id}`, `${providerName(r.provider || a.provider)} needs a permission decision`);
+    if (a.attention_id && needsYou(a) && !approvalsOf(a).length) {
+      events.set(`session:${a.session_id}:${a.attention_id}`, `${providerName(a.provider)} needs your input`);
+    }
   }
-  prevNeeds = ids;
+  if (prevNeeds && localStorage.getItem("agentforeman-notify") === "on" && "Notification" in window && Notification.permission === "granted") {
+    for (const [id, message] of events) {
+      if (!prevNeeds.has(id)) new Notification(message, { tag: id });
+    }
+  }
+  prevNeeds = new Set(events.keys());
 }
-
 // A rebuild under a pressed pointer swallows the click, and a rebuild under a text
 // selection drops it. Both wait, and the newest state renders once they end.
 let pointerDown = false;
@@ -934,9 +1057,19 @@ function connect() {
     c.classList.add("on");
     c.classList.remove("off");
     $("#conn-text").textContent = "Live";
-    apply(JSON.parse(e.data));
+    const state = JSON.parse(e.data);
+    connection = { stale: Boolean(state.stale), last_success_ms: state.generated_at };
+    apply(state);
+  });
+  es.addEventListener("health", (e) => {
+    connection = JSON.parse(e.data);
+    if (!holdRender()) render();
+    else pending = true;
   });
   es.onerror = () => {
+    connection = { ...connection, stale: true };
+    if (!holdRender()) render();
+    else pending = true;
     c.classList.add("off");
     c.classList.remove("on");
     $("#conn-text").textContent = "Reconnecting";
@@ -954,7 +1087,7 @@ function connect() {
 
 setInterval(() => {
   if (!S) return;
-  if ($("#conn").classList.contains("on")) $("#conn-text").textContent = pending ? "Paused while text is selected" : `Live · ${fmt(Date.now() - lastUpdate)} ago`;
+  if ($("#conn").classList.contains("on")) $("#conn-text").textContent = stale() ? "Data is stale" : pending ? "Paused while text is selected" : `Live · ${fmt(Date.now() - lastUpdate)} ago`;
   if (!holdRender() && document.querySelector(".tip[hidden]")) render();
 }, 5000);
 
@@ -1004,25 +1137,76 @@ async function post(path, body, retry = true) {
 async function openSession(sid) {
   const a = S && S.agents.find((x) => x.session_id === sid);
   if (!a) return;
+  if (a.provider === "codex") return toast("Open this session in Codex.");
   if (a.entrypoint === "cli") return toast("Terminal session. Switch to its terminal.");
   toast(`Opening ${nameOf(a)} in VS Code`);
   const r = await post("/api/open", { session_id: sid });
   if (!r.ok) toast(r.data.error || "Could not open VS Code.");
 }
 
-async function decide(requestId, behavior) {
-  const r = await post("/api/approve", { request_id: requestId, behavior });
-  toast(r.ok ? (behavior === "allow" ? "Approved. The session continues." : "Denied. The session hears that you said no.") : r.data.error || "Could not send the answer.");
-}
-
-async function approveSimilar(rid) {
-  confirmSimilar = null;
-  const r = await post("/api/approve", { request_id: rid, behavior: "allow", similar: true });
-  toast(r.ok ? `Approved ${r.data.count} calls.` : r.data.error || "Could not send the answer.");
+async function decide(requestId, revision, behavior, message = "") {
+  const item = findApproval(requestId);
+  if (stale() || !item || !matchesRequest(item.request, revision) || !readyForReview(item.request)) {
+    return toast("Open the current request before sending a decision.");
+  }
+  if (submitting.has(requestId)) return;
+  submitting.add(requestId);
+  const response = await post("/api/approve", { request_id: requestId, revision, behavior, message });
+  submitting.delete(requestId);
+  const status = response.data.results?.[0]?.status;
+  if (response.ok && (!status || status === "submitted")) {
+    denialDraft = null;
+    toast("Decision submitted. Check Decision history for delivery.");
+  } else {
+    toast(status ? statusLabel(status) : response.data.error || "Could not send the decision.");
+  }
   render();
 }
-
+function reviewBatch(rid, revision) {
+  const item = findApproval(rid);
+  if (stale() || !item || !matchesRequest(item.request, revision)) return toast("Open the current request before starting a review.");
+  const candidates = similarEntries(item.request);
+  if (candidates.length < 2) return;
+  const entries = candidates.map(({ agent, request }) => ({ agent, request }));
+  batchReview = { entries, checked: new Set(entries.map(({ request }) => request.request_id)), submitting: false, results: null };
+  render();
+  focusDrawer();
+}
+function batchDrawer() {
+  const review = batchReview;
+  const disabled = stale() || review.submitting || Boolean(review.results);
+  const options = review.entries.map(({ agent, request }) => {
+    const checked = review.checked.has(request.request_id);
+    const live = findApproval(request.request_id);
+    const valid = live && matchesRequest(live.request, request.revision);
+    const result = review.results?.find((r) => r.request_id === request.request_id);
+    return `<section class="approval"><div class="ap-h"><label><input type="checkbox" data-batch-select="${esc(request.request_id)}"${checked ? " checked" : ""}${disabled ? " disabled" : ""}> ${esc(nameOf(agent))} · ${esc(request.tool)}</label></div>
+      ${requestBody(agent, request)}${result ? `<div class="ap-hint">${esc(statusLabel(result.status))}</div>` : !review.results && !valid && !review.submitting ? '<div class="ap-hint">This request changed or closed. The server will check it again.</div>' : ""}</section>`;
+  }).join("");
+  return `<div class="d-head"><div class="d-title"><h3>Review similar requests</h3><button class="btn sm x" data-cancel-batch>${review.results ? "Done" : "Back"}</button></div>
+    <p class="d-wait">${review.results ? "Review the result for each request below." : "Select the commands or edits to approve. New requests stay outside this review."}</p>
+    ${stale() ? staleBanner() : ""}
+  </div><div class="d-body"><div class="approval-area batch-options">${options}</div></div><div class="drawer-footer">
+    ${review.results ? `<button class="btn" data-cancel-batch>Return to session</button>` : `<span aria-live="polite">${review.checked.size} selected</span><button class="btn ok" data-confirm-batch${disabled || !review.checked.size ? " disabled" : ""}>Approve selected</button>`}
+  </div>`;
+}
+async function approveBatch() {
+  const review = batchReview;
+  if (!review || stale() || review.submitting || review.results || !review.checked.size) return;
+  const requests = review.entries.filter(({ request }) => review.checked.has(request.request_id))
+    .map(({ request }) => ({ request_id: request.request_id, revision: request.revision }));
+  review.submitting = true;
+  render();
+  const response = await post("/api/approve", { requests, behavior: "allow" });
+  review.submitting = false;
+  if (response.ok) {
+    review.results = response.data.results || [];
+    toast(`${response.data.count || 0} decisions submitted.`);
+  } else toast(response.data.error || "Could not send the decisions.");
+  render();
+}
 async function changeRules(body, done) {
+  if (stale()) return false;
   const r = await post("/api/rules", body);
   if (!r.ok) {
     toast(r.data.error || "Could not change the rules.");
@@ -1032,40 +1216,79 @@ async function changeRules(body, done) {
   return true;
 }
 
-async function alwaysAllow(rule, rid) {
-  if (!(await changeRules({ action: "add", rule }))) return;
-  const on = S.rules && S.rules.enabled;
-  allowHint = on ? null : { rid, rule };
-  toast(on ? `Rule added: ${rule}. This call still waits for your answer.` : `Rule added: ${rule}. Rules are off, so it allows nothing yet.`);
+function beginRuleReview(rule, rid = "", revision = "") {
+  if (stale()) return;
+  const item = rid ? findApproval(rid) : null;
+  if (!rule || (rid && (!item || !matchesRequest(item.request, revision)))) return toast("Open the current request before creating a rule.");
+  if (!drawer && $("#drawer").hidden) reviewOpener = focusKey();
+  const cwd = item?.request.cwd || item?.agent.cwd || filt.project;
+  const session = item?.request.session_id || item?.agent.session_id;
+  ruleReview = { rule, rid, cwd, session, scope: cwd ? "project" : session ? "session" : "global", hours: "24", observe: true, saving: false };
   render();
+  focusDrawer();
 }
-
-async function addTypedRule() {
+function ruleDrawer() {
+  const r = ruleReview;
+  const selected = (value, actual) => value === actual ? " selected" : "";
+  return `<div class="d-head"><div class="d-title"><h3>Create rule</h3><button class="btn sm x" data-cancel-rule>Cancel</button></div></div><div class="d-body"><form class="rule-form" data-scope-form>
+    <div><strong>Matches</strong><pre class="ap-cmd">${esc(r.rule)}</pre></div>
+    <label>Scope <select data-rule-scope>${r.cwd ? `<option value="project"${selected("project", r.scope)}>Project</option>` : ""}${r.session ? `<option value="session"${selected("session", r.scope)}>This session</option>` : ""}<option value="global"${selected("global", r.scope)}>All Claude Code sessions</option></select></label>
+    <p class="muted">${r.scope === "session" ? esc(r.session) : r.scope === "project" ? esc(r.cwd) : "The rule applies across projects."}</p>
+    <label>Expires <select data-rule-expiry><option value="1"${selected("1", r.hours)}>In 1 hour</option><option value="24"${selected("24", r.hours)}>In 24 hours</option><option value="0"${selected("0", r.hours)}>Never</option></select></label>
+    <label class="rule-observe"><input type="checkbox" data-rule-observe${r.observe ? " checked" : ""}> Observe matches without approving</label>
+    <p class="muted">${r.observe ? "When rules are on, you can inspect matching calls on the Rules page." : "When rules are on, matching calls can run even while this page is closed."}</p>
+    ${stale() ? staleBanner() : ""}<div class="ap-actions"><button class="btn primary" type="submit" data-save-rule${stale() || r.saving ? " disabled" : ""}>Save rule</button><button class="btn" type="button" data-cancel-rule>Cancel</button></div>
+  </form></div>`;
+}
+function dismissRule() {
+  ruleReview = null;
+  if (!drawer) return closeDrawer();
+  render();
+  focusDrawer();
+}
+async function saveRule() {
+  const r = ruleReview;
+  if (!r || r.saving || stale()) return;
+  const body = { action: "add", rule: r.rule, observe: r.observe };
+  if (r.scope === "project") body.cwd = r.cwd;
+  if (r.scope === "session") body.session_id = r.session;
+  if (Number(r.hours)) body.expires_ms = Math.round(now()) + Number(r.hours) * 60 * MIN;
+  r.saving = true;
+  render();
+  const saved = await changeRules(body, r.observe ? "Observation rule saved." : "Allow rule saved.");
+  r.saving = false;
+  if (!saved) return render();
+  ruleDraft = "";
+  allowHint = r.rid ? { rid: r.rid, text: "Rule saved. This request still awaits a decision." } : null;
+  if (ruleReview === r) dismissRule();
+}
+function addTypedRule() {
   const rule = ruleDraft.trim();
   if (!rule) return toast("Type a rule first, for example Bash(npm test).");
-  if (await changeRules({ action: "add", rule }, `Rule added: ${rule}.`)) {
-    ruleDraft = "";
-    render();
-  }
+  beginRuleReview(rule);
 }
-
 async function setGuard(mode) {
   const r = await post("/api/guard", { mode });
   toast(r.ok ? `Same-file guard: ${GUARD[mode][0]}.` : r.data.error || "Could not change the guard.");
 }
 
 async function sendReply(sid) {
-  const text = (drafts[sid] || "").trim();
+  const text = (replyDrafts.get(sid)?.text || "").trim();
   if (!text) return toast("Write a reply first.");
-  const r = await post("/api/reply", { session_id: sid, text });
+  if (stale()) return toast("Wait for fresh session data.");
+  const draft = replyDrafts.get(sid);
+  const a = S.agents.find((item) => item.session_id === sid);
+  if (!a?.reply_ready || (a.reply_id || "") !== draft?.replyId) return toast("The waiting turn changed. Review the current turn.");
+  const r = await post("/api/reply", { session_id: sid, ...(draft.replyId ? { reply_id: draft.replyId } : {}), text });
   if (r.ok) {
-    delete drafts[sid];
+    replyDrafts.delete(sid);
     toast("Reply sent.");
     render(); // clear the box now; the "Sent" state follows with the next update
   } else toast(r.data.error || "Could not send the reply.");
 }
 
 async function sendSteer(id) {
+  if (stale()) return toast("Wait for fresh session data.");
   const text = (steerDrafts[id] || "").trim();
   if (!text) return toast("Write a note first.");
   if (!drawer) return;
@@ -1079,6 +1302,7 @@ async function sendSteer(id) {
 }
 
 async function stopSession(sid) {
+  if (stale()) return toast("Wait for fresh session data.");
   confirmStop = null;
   const r = await post("/api/stop", { session_id: sid });
   toast(r.ok ? "Stop sent. The session ends its turn at its next tool call." : r.data.error || "Could not stop the session.");
@@ -1086,48 +1310,82 @@ async function stopSession(sid) {
 }
 
 async function stopSubagent(sid, aid) {
+  if (stale()) return toast("Wait for fresh session data.");
   confirmStop = null;
   const r = await post("/api/stop", { session_id: sid, agent_id: aid });
   toast(r.ok ? "Stop sent. The subagent ends at its next tool call." : r.data.error || "Could not stop the subagent.");
   render();
 }
 
-function openDrawer(sid, aid = null) {
-  // Back from a subagent keeps the session tab you came from. A subagent opened from
-  // another page goes back to the Subagents tab, where it is listed.
-  if (!drawer || drawer.sid !== sid) drawerTab = aid ? "subagents" : "timeline";
-  drawer = { sid, aid };
+function openDrawer(sid, aid = null, rid = null) {
+  if ($("#drawer").hidden) reviewOpener = focusKey();
+  if (!drawer || drawer.sid !== sid || rid) drawerTab = aid ? "subagents" : "timeline";
+  drawer = { sid, aid, rid };
+  denialDraft = null;
   selected = sid;
   render();
+  focusDrawer();
 }
 function closeDrawer() {
   drawer = null;
+  batchReview = null;
+  ruleReview = null;
+  denialDraft = null;
   render();
+  restoreReviewOpener();
 }
-
 document.addEventListener("click", (e) => {
   const t = e.target;
-  if (t.closest("textarea, input[data-rule-input]")) return;
+  if (t.closest("textarea, input, select, label")) return;
+  const review = t.closest("[data-review]");
+  if (review) return openDrawer(review.dataset.sid, null, review.dataset.review);
   const ap = t.closest("[data-approve]");
-  if (ap) return decide(ap.dataset.approve, ap.dataset.behavior);
+  if (ap) return decide(ap.dataset.approve, ap.dataset.revision, ap.dataset.behavior);
   const sim = t.closest("[data-approve-similar]");
-  if (sim) {
-    const rid = sim.dataset.approveSimilar;
-    if (confirmSimilar && confirmSimilar.rid === rid && confirmSimilar.until > Date.now()) return approveSimilar(rid);
-    confirmSimilar = { rid, until: Date.now() + 4000 };
-    setTimeout(render, 4100);
+  if (sim) return reviewBatch(sim.dataset.approveSimilar, sim.dataset.revision);
+  if (t.closest("[data-confirm-batch]")) return approveBatch();
+  if (t.closest("[data-cancel-batch]")) {
+    batchReview = null;
+    render();
+    return focusDrawer();
+  }
+  const deny = t.closest("[data-deny-with-note]");
+  if (deny) {
+    denialDraft = { rid: deny.dataset.denyWithNote, revision: deny.dataset.revision, text: "" };
+    render();
+    return $("#denial-note")?.focus();
+  }
+  if (t.closest("[data-cancel-denial]")) {
+    denialDraft = null;
+    render();
+    return $("#drawer [data-deny-with-note]")?.focus();
+  }
+  const request = t.closest("[data-pick-request]");
+  if (request) {
+    drawer.rid = request.dataset.pickRequest;
+    denialDraft = null;
     return render();
   }
   const aa = t.closest("[data-always-allow]");
-  if (aa) return alwaysAllow(aa.dataset.alwaysAllow, aa.dataset.rid);
+  if (aa) return beginRuleReview(aa.dataset.alwaysAllow, aa.dataset.rid, aa.dataset.revision);
+  if (t.closest("[data-cancel-rule]")) return dismissRule();
+  const markRead = t.closest("[data-mark-read]");
+  if (markRead) {
+    if (stale()) return;
+    acknowledgedThrough = Math.round(now());
+    localStorage.setItem("agentforeman-read-through", String(acknowledgedThrough));
+    return render();
+  }
+  const change = t.closest("[data-view-change]");
+  if (change) return openDrawer(change.dataset.viewChange);
   if (t.closest("[data-rules-enabled]")) {
     const on = !(S.rules && S.rules.enabled);
-    return changeRules({ action: "enable", enabled: on }, on ? "Rules on. Matching calls run at once." : "Rules off. Every call goes to the page.");
+    return changeRules({ action: "enable", enabled: on }, on ? "Rules enabled. Review the scope of active rules." : "Rules disabled.");
   }
   const rr = t.closest("[data-rule-remove]");
-  if (rr) return changeRules({ action: "remove", rule: rr.dataset.ruleRemove }, "Rule removed.");
+  if (rr) return changeRules({ action: "remove", rule: rr.dataset.ruleRemove, ...(rr.dataset.ruleId ? { rule_id: rr.dataset.ruleId } : {}) }, "Rule removed.");
   const ra = t.closest("[data-rule-add]");
-  if (ra) return changeRules({ action: "add", rule: ra.dataset.ruleAdd }, `Rule added: ${ra.dataset.ruleAdd}.`);
+  if (ra) return beginRuleReview(ra.dataset.ruleAdd);
   if (t.closest("[data-rule-add-input]")) return addTypedRule();
   const gd = t.closest("[data-guard]");
   if (gd) return setGuard(gd.dataset.guard);
@@ -1181,7 +1439,7 @@ document.addEventListener("click", (e) => {
   const tab = t.closest("[data-tab]");
   if (tab) {
     drawerTab = tab.dataset.tab;
-    return renderDrawer();
+    return render();
   }
   const s = t.closest("[data-sort]");
   if (s) {
@@ -1202,7 +1460,7 @@ document.addEventListener("click", (e) => {
     return;
   }
   const row = t.closest("[data-sid]");
-  if (row) openDrawer(row.dataset.sid, row.dataset.aid || null);
+  if (row) openDrawer(row.dataset.sid, row.dataset.aid || null, row.dataset.requestRow || null);
 });
 
 addEventListener("hashchange", () => {
@@ -1223,12 +1481,58 @@ for (const type of ["input", "search"]) {
 }
 
 document.addEventListener("input", (e) => {
-  if (e.target.matches("textarea[data-reply]")) drafts[e.target.dataset.reply] = e.target.value;
+  if (e.target.matches("textarea[data-reply]")) replyDrafts.set(e.target.dataset.reply, { text: e.target.value, replyId: e.target.dataset.replyId });
   if (e.target.matches("textarea[data-steer]")) steerDrafts[e.target.dataset.steer] = e.target.value;
   if (e.target.matches("input[data-rule-input]")) ruleDraft = e.target.value;
+  if (denialDraft && e.target.matches("[data-denial-note]")) denialDraft.text = e.target.value;
 });
+document.addEventListener("change", (e) => {
+  const control = e.target;
+  if (batchReview && control.matches("[data-batch-select]")) {
+    if (control.checked) batchReview.checked.add(control.dataset.batchSelect);
+    else batchReview.checked.delete(control.dataset.batchSelect);
+    render();
+  }
+  if (!ruleReview) return;
+  if (control.matches("[data-rule-scope]")) ruleReview.scope = control.value;
+  else if (control.matches("[data-rule-expiry]")) ruleReview.hours = control.value;
+  else if (control.matches("[data-rule-observe]")) ruleReview.observe = control.checked;
+  else return;
+  render();
+});
+document.addEventListener("submit", (e) => {
+  if (e.target.matches("[data-denial-form]")) {
+    e.preventDefault();
+    const text = denialDraft?.text.trim();
+    if (text) decide(e.target.dataset.denialForm, e.target.dataset.revision, "deny", text);
+  } else if (e.target.matches("[data-scope-form]")) {
+    e.preventDefault();
+    saveRule();
+  }
+});
+function keepDrawerFocus(event) {
+  const panel = $("#drawer");
+  const focusable = [...panel.querySelectorAll("button:not(:disabled), a[href], textarea, input:not(:disabled), select:not(:disabled)")]
+    .filter((el) => el.offsetParent && el.getAttribute("aria-disabled") !== "true");
+  if (!focusable.length) {
+    event.preventDefault();
+    return focusDrawer();
+  }
+  const index = focusable.indexOf(document.activeElement);
+  if (index < 0 || (event.shiftKey ? index === 0 : index === focusable.length - 1)) {
+    event.preventDefault();
+    focusable[event.shiftKey ? focusable.length - 1 : 0].focus();
+  }
+}
 
 document.addEventListener("keydown", (e) => {
+  if (e.key === "Tab" && !$("#drawer").hidden) return keepDrawerFocus(e);
+  if (e.key === "Escape" && batchReview) {
+    batchReview = null;
+    render();
+    return focusDrawer();
+  }
+  if (e.key === "Escape" && ruleReview) return dismissRule();
   if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && e.target.matches("textarea[data-reply]")) {
     e.preventDefault();
     return sendReply(e.target.dataset.reply);
@@ -1244,7 +1548,7 @@ document.addEventListener("keydown", (e) => {
   if (e.metaKey || e.ctrlKey || e.altKey) return;
   const typing = e.target.matches("input, select, textarea");
   if (e.key === "Escape") {
-    if (e.target.matches("textarea")) return e.target.blur();
+    if (e.target.matches("textarea")) return focusDrawer();
     if (drawer && drawer.aid) return openDrawer(drawer.sid);
     if (drawer) return closeDrawer();
     if (e.target.id === "search" && filt.q) {
@@ -1258,10 +1562,18 @@ document.addEventListener("keydown", (e) => {
   if (typing) return;
   // Enter on a focused control presses that control only.
   if (e.key === "Enter" && e.target.closest("button, a, [data-tab]")) return;
+  const reviewButtons = [...document.querySelectorAll("#content .panel.attn [data-review], #content .panel.attn [data-reply-open]")];
+  if ($("#drawer").hidden && ["j", "k"].includes(e.key) && reviewButtons.length) {
+    const index = reviewButtons.indexOf(document.activeElement);
+    const next = e.key === "j" ? Math.min(index + 1, reviewButtons.length - 1) : Math.max(0, index - 1);
+    reviewButtons[next].focus();
+    return;
+  }
   const ids = [...document.querySelectorAll("#content table.sessions tbody tr[data-sid]")].map((r) => r.dataset.sid);
   const i = ids.indexOf(selected);
   if (e.key === "/") {
     e.preventDefault();
+    if (!$("#drawer").hidden) closeDrawer();
     $("#search").focus();
   } else if ((e.key === "j" || e.key === "k") && ids.length) {
     selected = ids[e.key === "j" ? Math.min(ids.length - 1, i + 1) : Math.max(0, i - 1)];
