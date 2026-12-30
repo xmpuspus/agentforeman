@@ -44,7 +44,8 @@ AUTO_FIELDS = (
     "mode",
     "rule_id",
 )
-RULE_FIELDS = ("cwd", "session_id", "expires_ms", "observe")
+RULE_FIELDS = hook.RULE_FIELDS
+rule_identity = hook.rule_identity
 request_revision = hook.request_revision
 
 
@@ -60,17 +61,47 @@ def reviewable(request):
     data = request.get("tool_input")
     if not isinstance(data, dict) or request.get("input_truncated"):
         return False
-    if hook.trimmed(data) != data:
+    if hook.trimmed(data) != data or (
+        "input_truncated" not in request and input_at_limit(data)
+    ):
         return False
-    if provider == "codex":
-        return tool in ("Bash", "apply_patch") and bool(data.get("command"))
-    if provider != "claude":
-        return False
-    if tool == "Bash":
+    if provider in ("claude", "codex") and (
+        tool == "Bash" or (provider == "codex" and tool == "apply_patch")
+    ):
         return isinstance(data.get("command"), str) and bool(data["command"].strip())
-    if tool in ("Edit", "Write", "MultiEdit"):
-        return bool(hook.file_path(data))
+    if provider != "claude" or not isinstance(data.get("file_path"), str):
+        return False
+    if not data["file_path"].strip():
+        return False
+    if tool == "Write":
+        return isinstance(data.get("content"), str)
+    if tool == "Edit":
+        return edit_strings_are_present(data)
+    if tool == "MultiEdit":
+        edits = data.get("edits")
+        return (
+            isinstance(edits, list)
+            and bool(edits)
+            and all(edit_strings_are_present(item) for item in edits)
+        )
     return False
+
+
+def input_at_limit(value):
+    """Old hooks did not mark input truncation."""
+    if isinstance(value, str):
+        return len(value) >= TEXT_CAP
+    if isinstance(value, list):
+        return len(value) >= 40 or any(input_at_limit(item) for item in value)
+    if isinstance(value, dict):
+        return len(value) >= 40 or any(input_at_limit(item) for item in value.values())
+    return False
+
+
+def edit_strings_are_present(data):
+    return isinstance(data, dict) and all(
+        isinstance(data.get(key), str) for key in ("old_string", "new_string")
+    )
 
 
 def request_expired(request, at_ms):
@@ -78,8 +109,9 @@ def request_expired(request, at_ms):
     return expires is not None and (type(expires) is not int or expires <= at_ms)
 
 
-def rule_identity(item):
-    return hook.rule_identity(item)
+def hook_alive(record):
+    pid = record.get("pid")
+    return type(pid) is int and pid > 0 and pid_alive(pid)
 
 
 def read_json(path):
@@ -95,7 +127,7 @@ def now_ms():
 
 def write_json(path, obj):
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     tmp.write_text(json.dumps(obj))
     os.replace(tmp, path)
 
@@ -171,24 +203,41 @@ class Control:
             data = read_json(path)
             if not isinstance(data, dict):
                 continue
-            if not pid_alive(data.get("pid")):
+            if not hook_alive(data):
                 if sub == "requests":
-                    hook.record_receipt(self.dir, data, "closed")
+                    self._close_approval(path, data, "closed")
+                    continue
                 path.unlink(missing_ok=True)
                 continue
             out.append(data)
         return out
 
+    def _close_approval(self, path, data, status):
+        rid = safe_id(data.get("id"))
+        if rid is not None and path.stem == rid:
+            decision = self.dir / "decisions" / f"{rid}.json"
+            answer = read_json(decision)
+            behavior = answer.get("behavior") if isinstance(answer, dict) else None
+            hook.record_receipt(self.dir, data, status, behavior)
+            decision.unlink(missing_ok=True)
+        path.unlink(missing_ok=True)
+
     def requests(self):
         by_session = {}
         at = now_ms()
-        for r in sorted(self._live("requests"), key=lambda r: r.get("created_ms") or 0):
-            if request_expired(r, at):
+        for r in sorted(
+            self._live("requests"),
+            key=lambda r: r["created_ms"] if type(r.get("created_ms")) is int else 0,
+        ):
+            rid = safe_id(r.get("id"))
+            if not rid or not isinstance(r.get("session_id"), str):
                 continue
-            if (
-                safe_id(r.get("id"))
-                and (self.dir / "decisions" / f"{r['id']}.json").exists()
-            ):
+            if request_expired(r, at):
+                self._close_approval(
+                    self.dir / "requests" / f"{rid}.json", r, "expired"
+                )
+                continue
+            if (self.dir / "decisions" / f"{rid}.json").exists():
                 continue  # answered, the hook is about to exit
             by_session.setdefault(r.get("session_id"), []).append(r)
         return by_session
@@ -252,7 +301,13 @@ class Control:
         now = time.time()
         for path in self._files(sub):
             data = read_json(path) or {}
-            if now - (data.get(field) or 0) / 1000 > max_s:
+            stamp = data.get(field) if isinstance(data, dict) else None
+            if type(stamp) not in (int, float) or now - stamp / 1000 > max_s:
+                if sub in ("stop", "notes") and isinstance(data, dict):
+                    tool = "Stop" if sub == "stop" else "Steer"
+                    hook.record_receipt(
+                        self.dir, {**data, "tool_name": tool}, "expired"
+                    )
                 path.unlink(missing_ok=True)
                 continue
             out[path.stem] = data
@@ -459,7 +514,7 @@ class Control:
         if (
             not isinstance(req, dict)
             or req.get("id") != rid
-            or not pid_alive(req.get("pid"))
+            or not hook_alive(req)
             or request_expired(req, now_ms())
         ):
             return "expired"
@@ -585,7 +640,7 @@ class Control:
         if not sid or not text:
             return "bad request"
         w = read_json(self.dir / "waiting" / f"{sid}.json")
-        if not isinstance(w, dict) or not pid_alive(w.get("pid")):
+        if not isinstance(w, dict) or not hook_alive(w):
             return "not waiting"
         wait_id = w.get("id")
         if wait_id is not None and (not safe_id(wait_id) or wait_id != reply_id):

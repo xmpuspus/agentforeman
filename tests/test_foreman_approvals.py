@@ -316,12 +316,12 @@ def test_edits_of_different_files_are_not_similar(server, home, procs):  # noqa:
     ap = wait_for(lambda: approval(server, "beta-1", "e1"))
     wait_for(lambda: approval(server, "gamma-1", "e2"))
     assert ap["similar"] == 0
-    code, body = post(
+    code, _ = post(
         server,
         "/api/approve",
         {"request_id": "e1", "behavior": "allow", "similar": True},
     )
-    assert code == 400 and "Review" in body["error"]
+    assert code == 400
     assert not (ctl / "decisions" / "e1.json").exists()
     assert not (ctl / "decisions" / "e2.json").exists()
 

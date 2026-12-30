@@ -40,6 +40,7 @@ SESSION_STOP_REASON = "The user stopped this session from AgentForeman."
 NOTE_PREFIX = "Note from the user, sent from AgentForeman while you work:\n\n"
 TEXT_CAP = 4000
 RECEIPT_ID = re.compile(r"[A-Za-z0-9_-]{1,80}")
+RECEIPT_STATES = {"submitted", "ack", "outside", "closed", "expired", "superseded"}
 RULE_FIELDS = ("cwd", "session_id", "expires_ms", "observe")
 # The tool call's own row sits near the end of the transcript when the dialog opens.
 TAIL_BYTES = 512 * 1024
@@ -115,7 +116,11 @@ def request_revision(request):
 def record_receipt(folder, request, status, behavior=None):
     """Stores a control outcome without saving the command or user message."""
     rid = request.get("id")
-    if not isinstance(rid, str) or not RECEIPT_ID.fullmatch(rid):
+    if (
+        not isinstance(rid, str)
+        or not RECEIPT_ID.fullmatch(rid)
+        or status not in RECEIPT_STATES
+    ):
         return
     try:
         path = Path(folder) / "receipts" / f"{rid}.{status}.json"
@@ -737,7 +742,10 @@ def claim(path):
 
 
 def pre_tool(output):
-    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", **output}}))
+    print(
+        json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", **output}}),
+        flush=True,
+    )
 
 
 def deny_stopped():
