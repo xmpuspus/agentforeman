@@ -732,7 +732,7 @@ function viewRules() {
   const R = S.rules || NO_RULES;
   const mode = (S.guard && S.guard.mode) || "warn";
   const sessionName = (sid) => (S.agents.find((a) => a.session_id === sid) || {}).name || sid || "-";
-  const sw = `<button class="switch${R.enabled ? " on" : ""}" role="switch" aria-checked="${esc(R.enabled)}" data-rules-enabled data-tip="${R.enabled ? "Turn rules off. Every call goes to the page again." : "Turn rules on."}"><span class="knob"></span>${R.enabled ? "Rules on" : "Rules off"}</button>`;
+  const sw = `<button class="switch${R.enabled ? " on" : ""}" role="switch" aria-checked="${esc(R.enabled)}" data-rules-enabled data-tip="${R.enabled ? "Disable automatic approval. Observation rules still record matches." : "Enable automatic approval for allow rules."}"><span class="knob"></span>${R.enabled ? "Auto approval on" : "Auto approval off"}</button>`;
   const items = R.items.length
     ? `<ul class="rule-list">${R.items.map((i) => {
       const scope = i.cwd || (i.session_id ? `Session ${sessionName(i.session_id)}` : "All Claude Code sessions");
@@ -1274,7 +1274,7 @@ function ruleDrawer() {
     <p class="muted">${r.scope === "session" ? esc(r.session) : r.scope === "project" ? esc(r.cwd) : "The rule applies across projects."}</p>
     <label>Expires <select data-rule-expiry><option value="1"${selected("1", r.hours)}>In 1 hour</option><option value="24"${selected("24", r.hours)}>In 24 hours</option><option value="0"${selected("0", r.hours)}>Never</option></select></label>
     <label class="rule-observe"><input type="checkbox" data-rule-observe${r.observe ? " checked" : ""}> Observe matches without approving</label>
-    <p class="muted">${r.observe ? "When rules are on, you can inspect matching calls on the Rules page." : "When rules are on, matching calls can run even while this page is closed."}</p>
+    <p class="muted">${r.observe ? "Inspect recorded matches on the Rules page even with automatic approval off." : "When rules are on, matching calls can run even while this page is closed."}</p>
     ${stale() ? staleBanner() : ""}<div class="ap-actions"><button class="btn primary" type="submit" data-save-rule${stale() || r.saving ? " disabled" : ""}>Save rule</button><button class="btn" type="button" data-cancel-rule>Cancel</button></div>
   </form></div>`;
 }
