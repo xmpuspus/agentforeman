@@ -233,7 +233,12 @@ class IntegratedCollector(Collector):
         rows = {}
         for file in (self.folder / "observations").glob("codex-*.json"):
             row = read_json(file)
-            if not isinstance(row, dict) or type(row.get("updated")) is not int:
+            if (
+                not isinstance(row, dict)
+                or type(row.get("updated")) is not int
+                or not isinstance(row.get("cwd"), str)
+                or row.get("event") not in codex.EVENTS
+            ):
                 continue
             if at - row["updated"] > codex.LIFETIME_MS:
                 file.unlink(missing_ok=True)
@@ -270,6 +275,7 @@ class IntegratedCollector(Collector):
             agent.update(
                 provider="codex",
                 kind="codex",
+                native_id=entry["sessionId"].removeprefix("codex-"),
                 name="Codex " + entry["sessionId"][6:14],
                 controls=False,
                 busy=False,
@@ -288,13 +294,20 @@ class IntegratedCollector(Collector):
                     )
                 agent["attention_id"] = f"{entry['sessionId']}:{event}:{updated}"
             result = entry.get("exit_code")
-            label = event + " " + (entry.get("tool") or "")
+            label = event + " " + (safe_id(entry.get("tool")) or "")
             if result is not None:
                 label += f" (exit {result})"
             agent["changes"] = [
                 {"at_ms": updated, "kind": "hook", "label": label.strip()}
             ]
-            for fact in entry.get("results", []):
+            facts = entry.get("results")
+            for fact in facts if isinstance(facts, list) else []:
+                if (
+                    not isinstance(fact, dict)
+                    or type(fact.get("at_ms")) is not int
+                    or not isinstance(fact.get("tool"), str)
+                ):
+                    continue
                 code = fact.get("exit_code")
                 if event != "PostToolUse" or fact["at_ms"] != updated:
                     outcome = "output received" if code is None else f"exit {code}"

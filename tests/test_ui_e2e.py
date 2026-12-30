@@ -537,6 +537,31 @@ def test_stop_asks_to_confirm_then_stops(page, home):  # noqa: F811
     )
 
 
+def test_codex_hook_panel_preserves_native_id_and_source(page, home):  # noqa: F811
+    from agentforeman.codex import observe
+
+    observe(
+        home["control"],
+        {
+            "session_id": "sample-thread",
+            "cwd": str(home["codex"]),
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Bash",
+            "tool_response": {"exit_code": 1},
+        },
+        False,
+    )
+    page.goto(page.url.split("#")[0] + "#sessions")
+    page.locator("tr[data-sid='codex-sample-thread'] .cell-main").first.click()
+    assert (
+        page.locator("#drawer [data-copy]").get_attribute("data-copy")
+        == "sample-thread"
+    )
+    assert "Bash (exit 1)" in page.locator("#drawer").inner_text()
+    assert page.text_content("#ctl-state") == "Claude controls off"
+    assert page.locator("#drawer [data-open], #drawer [data-stop-session]").count() == 0
+
+
 def test_controls_off_points_to_the_claude_app(page):
     assert page.text_content("#ctl-state") == "Controls off"
     page.goto(page.url.split("#")[0] + "#subagents")

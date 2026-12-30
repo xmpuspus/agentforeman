@@ -65,7 +65,7 @@ const span = (a, b) => (a == null ? "-" : fmt((b ?? now()) - a));
 const clock = (ts) => (ts == null ? "" : new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }));
 const stamp = (ts) => (ts == null ? "No timestamp" : new Date(ts).toLocaleString());
 const ktok = (n) => (n == null ? "-" : n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : `${n}`);
-const host = (a) => (a.entrypoint === "claude-vscode" ? "VS Code" : a.entrypoint === "cli" ? "Terminal" : a.entrypoint || "-");
+const host = (a) => (a.provider === "codex" ? "Codex hook" : a.entrypoint === "claude-vscode" ? "VS Code" : a.entrypoint === "cli" ? "Terminal" : a.entrypoint || a.session_kind || "-");
 const sum = (arr) => (arr || []).reduce((x, y) => x + y, 0);
 
 function modelName(m) {
@@ -872,6 +872,7 @@ function workspaceDetails(a) {
 }
 function sessionDrawer(a) {
   const subs = a.subagents || [];
+  const nativeId = a.native_id || a.session_id;
   const tabs = [["timeline", "Timeline"], ["trace", "Trace"], ["subagents", `Subagents (${subs.length})`], ["details", "Details"]]
     .map(([t, l]) => `<button data-tab="${t}" class="${drawerTab === t ? "on" : ""}">${l}</button>`)
     .join("");
@@ -882,7 +883,7 @@ function sessionDrawer(a) {
       ? `<table class="grid"><colgroup><col style="width:180px"><col><col style="width:84px"><col style="width:64px"></colgroup><thead><tr>${hth("Status", "Subagent state.")}${hth("Subagent", "The subagent's task, with its name and type below.")}${hth("Duration", "From start to finish, or to now.", "num")}${hth("Calls", "Tool calls in its transcript.", "num")}</tr></thead><tbody>${subRows(a, ["status", "name", "duration", "calls"])}</tbody></table>`
       : `<div class="empty">No subagents in the last 6h.</div>`;
   } else if (drawerTab === "details") {
-    body = `<dl class="kv"><dt>Folder</dt><dd>${esc(a.cwd)}</dd><dt>Session ID</dt><dd>${esc(a.session_id)}</dd><dt>Process</dt><dd>${esc(a.pid)}</dd>
+    body = `<dl class="kv"><dt>Folder</dt><dd>${esc(a.cwd)}</dd><dt>Session ID</dt><dd>${esc(nativeId)}</dd><dt>Process</dt><dd>${esc(a.pid || "Unavailable")}</dd>
       <dt>Host</dt><dd>${esc(host(a))}</dd><dt>Model</dt><dd>${esc(a.model || "-")}</dd><dt>Context</dt><dd>${esc(a.context_tokens ?? "-")} tokens</dd>
       <dt>Started</dt><dd>${esc(stamp(a.started_ms))}</dd><dt>Transcript</dt><dd>${esc(a.transcript || "Not found")}</dd></dl>${usageDetails(a)}${workspaceDetails(a)}`;
   } else {
@@ -890,14 +891,14 @@ function sessionDrawer(a) {
       ${a.last_message ? `<div class="msg"><div class="msg-h">${stateOf(a) === "finished" ? "Agent report" : "Latest reply"}</div>${esc(a.last_message)}</div>` : ""}
       ${a.provider !== "codex" ? replyBox(a) : ""}
       ${a.provider !== "codex" ? steerBox(a.session_id, nameOf(a), a.note, a.busy && !stale()) : ""}
-      ${timelineHtml(a.timeline || [], "No tool calls in the transcript tail.", stateOf(a) !== "running")}`;
+      ${a.provider === "codex" ? `<h4>Recent hook events</h4><ul class="record-list">${(a.changes || []).map((event) => `<li><time>${clock(event.at_ms)}</time><span>${esc(event.label)}</span></li>`).join("")}</ul>` : timelineHtml(a.timeline || [], "No tool calls in the transcript tail.", stateOf(a) !== "running")}`;
   }
   const run = subs.filter(isWorkingSub).length;
   return `<div class="d-head">
       <div class="d-title">${badge(stateOf(a), run && stateOf(a) === "running" ? ` · ${run} subagents` : "")}<h3 data-tip="${esc(nameOf(a))}">${esc(nameOf(a))}</h3><button class="btn sm x" data-close aria-label="Close" data-tip="Close the panel (Esc).">Close</button></div>
-      <div class="d-meta">${a.title ? `<span>${esc(a.name)}</span>` : ""}<span>${esc(a.project)}</span><span>${esc(host(a))}</span><span>${esc(modelName(a.model))}</span><span>${esc(ktok(a.context_tokens))} context</span><span>Since ${since(a.since_ms)}</span></div>
+      <div class="d-meta">${a.title ? `<span>${esc(a.name)}</span>` : ""}<span>${esc(a.project)}</span><span>${esc(host(a))}</span>${a.model ? `<span>${esc(modelName(a.model))}</span>` : ""}${a.context_tokens != null ? `<span>${esc(ktok(a.context_tokens))} context</span>` : ""}<span>Since ${since(a.since_ms)}</span></div>
       ${a.repeating || sharedChip(a) ? `<div class="d-flags">${repeatChip(a.repeating)}${sharedChip(a)}</div>` : ""}
-      <div class="d-actions">${openButton(a, "btn primary", "Open in VS Code")}${remoteLink(a)}<button class="btn" data-copy="${esc(a.session_id)}" data-tip="${esc(a.session_id)}">Copy session ID</button>${a.provider !== "codex" ? stopSessionButton(a) : ""}</div>
+      <div class="d-actions">${openButton(a, "btn primary", "Open in VS Code")}${remoteLink(a)}<button class="btn" data-copy="${esc(nativeId)}" data-tip="${esc(nativeId)}">Copy session ID</button>${a.provider !== "codex" ? stopSessionButton(a) : ""}</div>
       ${a.waiting_for && !approvalsOf(a).length ? `<p class="d-wait">Waiting for ${esc(String(a.waiting_for).replace(/_/g, " "))}. Check the native session.</p>` : ""}
       ${stale() ? staleBanner() : ""}
     </div><div class="d-body"><div class="approval-area">${approvalCard(a)}</div><div class="tabs">${tabs}</div>${body}</div>`;
@@ -947,7 +948,8 @@ function render() {
   $("#nav-rules").dataset.tip = `Rules are ${rules.enabled ? "on" : "off"}. ${rules.items.length} rules.`;
   const ci = S.controls_installed;
   const pill = $("#ctl-state");
-  pill.textContent = ci ? (ci.verified ? "Controls configured" : ci.current ? "Setup unverified" : "Controls outdated") : "Controls off";
+  const hasCodex = S.sources?.codex_hooks?.status === "ok" || S.agents.some((a) => a.provider === "codex");
+  pill.textContent = ci ? (ci.verified ? "Controls configured" : ci.current ? "Setup unverified" : "Controls outdated") : hasCodex ? "Claude controls off" : "Controls off";
   pill.classList.toggle("on", Boolean(ci && ci.verified));
   pill.dataset.tip = ci?.detail || (ci ? "Check the installed hooks with agentforeman doctor." : "Run agentforeman install to configure Claude Code controls.");
   const view = { overview: viewOverview, sessions: viewSessions, subagents: viewSubagents, activity: viewActivity, codex: viewCodex, rules: viewRules }[route];
