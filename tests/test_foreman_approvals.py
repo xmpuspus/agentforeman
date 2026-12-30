@@ -131,6 +131,48 @@ def test_a_write_inside_the_session_folder_diffs_against_the_file(
     assert "-beta" in ap["diff"] and "+gamma" in ap["diff"] and "alpha" in ap["diff"]
 
 
+def test_write_requires_a_new_review_after_the_file_changes(
+    server, home, procs, tmp_path
+):
+    cwd = real_session(home, procs, tmp_path)
+    target = cwd / "notes.txt"
+    target.write_text("original\n")
+    ctl = home["control"]
+    request(
+        ctl,
+        "write",
+        procs(),
+        "sid-real",
+        "Write",
+        {"file_path": str(target), "content": "replacement\n"},
+    )
+    first = wait_for(lambda: approval(server, "real-1", "write"))
+    assert first["reviewable"] and "-original" in first["diff"]
+    target.write_text("changed\n")
+    decision = {
+        "request_id": "write",
+        "revision": first["revision"],
+        "behavior": "allow",
+    }
+    assert post(server, "/api/approve", decision)[0] == 409
+    assert not (ctl / "decisions" / "write.json").exists()
+
+    def updated():
+        current = approval(server, "real-1", "write")
+        return current if current and current["revision"] != first["revision"] else None
+
+    current = wait_for(updated)
+    assert current["reviewable"] and "-changed" in current["diff"]
+    assert (
+        post(server, "/api/approve", {**decision, "revision": current["revision"]})[0]
+        == 200
+    )
+    raw = json.loads((ctl / "requests" / "write.json").read_text())
+    outcome = json.loads((ctl / "decisions" / "write.json").read_text())
+    assert outcome["revision"] == request_revision(raw)
+    assert outcome["revision"] != current["revision"]
+
+
 def test_a_write_of_a_new_file_shows_all_lines_as_added(server, home, procs, tmp_path):  # noqa: F811
     cwd = real_session(home, procs, tmp_path)
     inp = {"file_path": str(cwd / "new.txt"), "content": "hello\nworld\n"}
@@ -199,6 +241,42 @@ def test_a_write_of_a_large_file_shows_no_diff(server, home, procs, tmp_path):  
     )
     ap = wait_for(lambda: approval(server, "real-1", "wr5"))
     assert ap["diff"] is None and ap["diff_note"]
+    assert ap["reviewable"] is False
+    assert (
+        post(
+            server,
+            "/api/approve",
+            {"request_id": "wr5", "revision": ap["revision"], "behavior": "allow"},
+        )[0]
+        == 409
+    )
+    assert not (home["control"] / "decisions" / "wr5.json").exists()
+
+
+def test_truncated_multiedit_needs_native_review(server, home, procs):
+    request(
+        home["control"],
+        "multi",
+        procs(),
+        "sid-beta",
+        "MultiEdit",
+        {
+            "file_path": "/work/beta/app.py",
+            "edits": [
+                {"old_string": "a" * 3800, "new_string": "b" * 3800} for _ in range(3)
+            ],
+        },
+    )
+    ap = wait_for(lambda: approval(server, "beta-1", "multi"))
+    assert ap["diff"] and ap["diff_note"] and not ap["reviewable"]
+    assert (
+        post(
+            server,
+            "/api/approve",
+            {"request_id": "multi", "revision": ap["revision"], "behavior": "allow"},
+        )[0]
+        == 409
+    )
 
 
 def test_a_bash_approval_has_no_diff(server, home, procs):  # noqa: F811

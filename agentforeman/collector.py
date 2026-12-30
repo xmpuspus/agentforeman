@@ -1445,7 +1445,8 @@ class Collector:
         return None
 
     def _approval(self, req, cwd):
-        from agentforeman.control import request_revision, reviewable
+        from agentforeman.control import preview_revision, request_revision, reviewable
+        from agentforeman.diffs import EDIT_PREVIEW_TOOLS
 
         inp = req.get("tool_input") if isinstance(req.get("tool_input"), dict) else {}
         tool = req.get("tool_name") or ""
@@ -1453,12 +1454,20 @@ class Collector:
         key = hook.rule_key(tool, inp)
         rid = req.get("id")
         provider = req.get("provider") or "claude"
-        revision = request_revision(req)
-        diff_key = (rid, revision, cwd)
-        if diff_key not in self.diffs:
-            self.diffs[diff_key] = approval_diff(tool, inp, cwd)
-        self.diffs_seen.add(diff_key)
-        diff, note = self.diffs[diff_key]
+        diff_key = (rid, request_revision(req), cwd)
+        if tool == "Write":
+            diff, note, baseline = approval_diff(tool, inp, cwd)
+            if self.control:
+                self.control.remember_write_review_root(req, cwd)
+        else:
+            if diff_key not in self.diffs:
+                self.diffs[diff_key] = approval_diff(tool, inp, cwd)
+            self.diffs_seen.add(diff_key)
+            diff, note, baseline = self.diffs[diff_key]
+        revision = preview_revision(req, diff, baseline)
+        can_review = reviewable(req) and (
+            tool not in EDIT_PREVIEW_TOOLS or (bool(diff) and not note)
+        )
         similar = sum(
             1
             for r, k in self.ctl["keys"]
@@ -1469,7 +1478,7 @@ class Collector:
         return {
             "request_id": rid,
             "revision": revision,
-            "reviewable": reviewable(req),
+            "reviewable": can_review,
             "session_id": req.get("session_id"),
             "provider": provider,
             "cwd": req.get("cwd") or cwd,
@@ -1485,7 +1494,7 @@ class Collector:
             "diff": diff,
             "diff_note": note,
             "rule_key": key,
-            "rule_ok": provider == "claude" and hook.rule_valid(key),
+            "rule_ok": provider == "claude" and can_review and hook.rule_valid(key),
             "similar": similar,
         }
 

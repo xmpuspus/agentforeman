@@ -17,6 +17,7 @@ from collections import deque
 from pathlib import Path
 
 from agentforeman.collector import pid_alive
+from agentforeman.diffs import EDIT_PREVIEW_TOOLS, approval_diff
 from agentforeman.rulelib import HOOK_SOURCE, hook
 
 STOP_MAX_S = 6 * 3600
@@ -47,6 +48,7 @@ AUTO_FIELDS = (
 RULE_FIELDS = hook.RULE_FIELDS
 rule_identity = hook.rule_identity
 request_revision = hook.request_revision
+REVIEW_ROOTS_KEEP = 1000
 
 
 def safe_id(value):
@@ -102,6 +104,15 @@ def edit_strings_are_present(data):
     return isinstance(data, dict) and all(
         isinstance(data.get(key), str) for key in ("old_string", "new_string")
     )
+
+
+def preview_revision(request, diff, baseline):
+    revision = request_revision(request)
+    if request.get("tool_name") in EDIT_PREVIEW_TOOLS:
+        return request_revision(
+            {"request": revision, "diff": diff, "baseline": baseline}
+        )
+    return revision
 
 
 def request_expired(request, at_ms):
@@ -165,6 +176,7 @@ class Control:
         )  # (offset, hits per rule, newest)
         self._edits = (None, 0.0)  # (files last written, time.time() of that write)
         self._history = (None, [])
+        self._write_review_roots = {}
 
     def _files(self, sub):
         try:
@@ -482,6 +494,16 @@ class Control:
     def decide_selection(self, requests, behavior, message=None):
         return self._decide(requests, behavior, message, True)
 
+    def remember_write_review_root(self, request, cwd):
+        """Keeps the directory the collector used to make the Write preview."""
+        key = request_revision(request)
+        with self.lock:
+            self._write_review_roots.pop(key, None)
+            if cwd:
+                self._write_review_roots[key] = cwd
+            if len(self._write_review_roots) > REVIEW_ROOTS_KEEP:
+                self._write_review_roots.pop(next(iter(self._write_review_roots)))
+
     def _decide(self, requests, behavior, message, batch):
         if (
             not isinstance(requests, list)
@@ -519,10 +541,20 @@ class Control:
         ):
             return "expired"
         actual = request_revision(req)
-        if revision is not None and actual != revision:
+        tool = req.get("tool_name")
+        is_edit = tool in EDIT_PREVIEW_TOOLS
+        if not is_edit and revision is not None and actual != revision:
             return "changed"
-        if not reviewable(req):
+        if not reviewable(req) or (is_edit and revision is None):
             return "native_review"
+        if is_edit:
+            with self.lock:
+                cwd = self._write_review_roots.get(actual, "")
+            diff, note, baseline = approval_diff(tool, req["tool_input"], cwd)
+            if not diff or note:
+                return "native_review"
+            if revision != preview_revision(req, diff, baseline):
+                return "changed"
         decision = self.dir / "decisions" / f"{rid}.json"
         try:
             if not path.is_file():

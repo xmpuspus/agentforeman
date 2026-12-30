@@ -5,12 +5,14 @@ outside it ever reaches /api/state. SPEC.md, section Foreman, holds the rules.
 """
 
 import difflib
+import hashlib
 import os
 import stat
 from pathlib import Path
 
 DIFF_CAP = 20_000
 WRITE_MAX_BYTES = 256 * 1024
+EDIT_PREVIEW_TOOLS = frozenset({"Edit", "MultiEdit", "Write"})
 # The permission hook keeps this many characters of each input string, and 40 list items.
 HOOK_TEXT_CAP = 4000
 HOOK_LIST_CAP = 40
@@ -22,15 +24,19 @@ def lines_of(n):
 
 
 def unified(path, old, new):
-    return list(
-        difflib.unified_diff(
-            str(old or "").splitlines(),
-            str(new or "").splitlines(),
-            path,
-            path,
-            lineterm="",
-        )
+    lines = difflib.unified_diff(
+        str(old or "").splitlines(keepends=True),
+        str(new or "").splitlines(keepends=True),
+        path,
+        path,
+        lineterm="",
     )
+    out = []
+    for i, line in enumerate(lines):
+        out.append(line.removesuffix("\n").replace("\r", r"\r"))
+        if i >= 2 and line.startswith(("-", "+")) and not line.endswith("\n"):
+            out.append("\\ No newline at end of text")
+    return out
 
 
 def capped(out, note=None):
@@ -51,69 +57,90 @@ def inside(path, folder):
     return Path(path).is_relative_to(folder)
 
 
+def file_signature(st):
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
 def old_text(path, cwd):
-    """Returns (text of the file, None), ("", None) for a missing file, or (None, reason)."""
+    """Reads the text and identifies its baseline inside the session folder."""
     outside = "the file is outside the session folder"
-    if not cwd or not os.path.isabs(path):
-        return None, outside
+    if not cwd or not os.path.isabs(path) or "\0" in path:
+        return None, None, outside
     root = os.path.realpath(cwd)
-    # realpath follows every link, so a link out of the folder resolves outside it.
     real = os.path.realpath(path)
     if not os.path.isdir(root) or not inside(real, root):
-        return None, outside
+        return None, None, outside
     try:
         st = os.stat(real)
     except FileNotFoundError:
-        return "", None
+        return "", (real, "missing"), None
     except OSError:
-        return None, "AgentForeman cannot read the file"
-    # A second hard link can be a file outside the folder under a name inside it.
-    if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
-        return None, "it is not a plain file"
+        return None, None, "the file cannot be read"
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        return None, None, "it is not a plain file"
     if st.st_size > WRITE_MAX_BYTES:
-        return None, "the file is larger than 256 KB"
+        return None, None, "the file is larger than 256 KB"
+    changed = "the file changed while AgentForeman read it"
     try:
         fd = os.open(real, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as f:
             fst = os.fstat(f.fileno())
-            if not stat.S_ISREG(fst.st_mode) or fst.st_size > WRITE_MAX_BYTES:
-                return None, "the file changed while AgentForeman read it"
+            if file_signature(st) != file_signature(fst) or fst.st_nlink != 1:
+                return None, None, changed
             data = f.read(WRITE_MAX_BYTES + 1)
+            end = os.fstat(f.fileno())
+            if (
+                len(data) != fst.st_size
+                or file_signature(end) != file_signature(fst)
+                or os.path.realpath(path) != real
+            ):
+                return None, None, changed
     except OSError:
-        return None, "AgentForeman cannot read the file"
+        return None, None, "the file cannot be read"
     if b"\0" in data:
-        return None, "it is a binary file"
-    return data.decode(errors="replace"), None
+        return None, None, "it is a binary file"
+    try:
+        text = data.decode()
+    except UnicodeDecodeError:
+        return None, None, "the file is not UTF-8 text"
+    baseline = real, st.st_dev, st.st_ino, hashlib.sha256(data).hexdigest()
+    return text, baseline, None
 
 
 def write_diff(path, content, cwd):
     n = len(content.splitlines())
     if was_cut(content):
-        return None, (
-            f"Writes {lines_of(n)} or more. The hook stored only the first 4000 "
-            "characters, so AgentForeman shows no diff."
-        )
-    old, why = old_text(path, cwd)
+        return None, CUT_NOTE, None
+    old, baseline, why = old_text(path, cwd)
     if why:
-        return None, f"Writes {lines_of(n)}. AgentForeman shows no diff, because {why}."
-    return capped(unified(path, old, content))
+        note = f"Writes {lines_of(n)}. AgentForeman shows no diff, because {why}."
+        return None, note, None
+    diff, note = capped(unified(path, old, content))
+    return diff, note, baseline
 
 
 def approval_diff(tool, inp, cwd):
-    """Returns (diff text or None, note or None) for one approval."""
+    """Returns the diff, any reason it is incomplete, and the Write baseline."""
     path = str(inp.get("file_path") or "")
-    if tool == "Edit":
-        old, new = inp.get("old_string"), inp.get("new_string")
-        return capped(unified(path, old, new), CUT_NOTE if was_cut(old, new) else None)
-    if tool == "MultiEdit":
-        edits = [e for e in inp.get("edits") or [] if isinstance(e, dict)]
-        out, cut = [], len(edits) >= HOOK_LIST_CAP
-        for e in edits:
-            old, new = e.get("old_string"), e.get("new_string")
-            # Each edit gets its own hunk. Only the first keeps the file header.
-            out += unified(path, old, new)[2 if out else 0 :]
-            cut = cut or was_cut(old, new)
-        return capped(out, CUT_NOTE if cut else None)
     if tool == "Write":
         return write_diff(path, str(inp.get("content") or ""), cwd)
-    return None, None
+    if tool == "Edit":
+        edits = [inp]
+    elif tool == "MultiEdit" and isinstance(inp.get("edits"), list):
+        edits = [e for e in inp["edits"] if isinstance(e, dict)]
+    else:
+        return None, None, None
+    out, cut, missing = [], len(edits) >= HOOK_LIST_CAP, False
+    for edit in edits:
+        old, new = edit.get("old_string"), edit.get("new_string")
+        lines = unified(path, old, new)
+        missing = missing or not lines
+        if lines and edit.get("replace_all") is True:
+            lines.append("\\ Replace every match in this edit")
+        out += lines[2 if out else 0 :]
+        cut = cut or was_cut(old, new)
+    note = CUT_NOTE if cut else None
+    if missing and out and not note:
+        note = "One edit has identical old and new text."
+    diff, note = capped(out, note)
+    return diff, note, None

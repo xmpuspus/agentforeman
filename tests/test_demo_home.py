@@ -130,7 +130,16 @@ def test_demo_approves_similar_calls_and_an_edit():
             "submitted",
             "submitted",
         ]
-        assert ctl.decide("demo-edit", "allow") is None
+        demo_edit = next(
+            item
+            for item in collector.snapshot()["approvals"]
+            if item["request_id"] == "demo-edit"
+        )
+        error, outcomes = ctl.decide_request(
+            "demo-edit", "allow", revision=demo_edit["revision"]
+        )
+        assert error is None
+        assert outcomes == [{"request_id": "demo-edit", "status": "submitted"}]
 
         def answered():
             by = {a["name"]: a for a in collector.snapshot()["agents"]}
